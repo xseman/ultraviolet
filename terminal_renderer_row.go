@@ -267,27 +267,43 @@ func sameColor(a, b color.Color) bool {
 	return sameValue(a, b)
 }
 
+// bare returns whether the cell surely has neither a style nor a link.
+func (c *Cell) bare() bool {
+	return c.Style.Fg == nil && c.Style.Bg == nil && c.Style.UnderlineColor == nil &&
+		c.Style.Underline|c.Style.Attrs == 0 && len(c.Link.URL)|len(c.Link.Params) == 0
+}
+
+// isASCII returns whether the cell is one ASCII character.
+func (c *Cell) isASCII() bool {
+	return len(c.Content) == 1 && c.Width == 1 && c.Content[0]-1 < utf8.RuneSelf-1
+}
+
 // read sets the cells of r to those of l, blank past its end.
 func (b *codebook) read(r *row, l Line) {
 	l = l[:min(len(l), len(r.cells))]
 	cells := r.cells[:len(l)]
 	last := &EmptyCell // the last cell with a pen, and its pen
 	var ink code
-	for x := range l {
-		c := &l[x]
+	for x := 0; x < len(l); x++ {
+		// Most cells are bare characters, a loop of their own calls nothing.
+		for x < len(l) && l[x].bare() && l[x].isASCII() {
+			cells[x] = 1<<runeBits | code(l[x].Content[0])
+			x++
+		}
+		if x == len(l) {
+			break
+		}
 
-		// Most cells have no style, and the rest mostly that of the last one.
+		c := &l[x]
 		var cell code
-		if c.Style.Fg != nil || c.Style.Bg != nil || c.Style.UnderlineColor != nil ||
-			c.Style.Underline|c.Style.Attrs != 0 || len(c.Link.URL)|len(c.Link.Params) != 0 {
+		if !c.bare() {
 			if !samePen(c, last) {
 				ink = code(b.pen(&c.Style, &c.Link)) << penShift
 			}
 			last = c
 			cell = ink
 		}
-
-		if len(c.Content) == 1 && c.Width == 1 && c.Content[0]-1 < utf8.RuneSelf-1 {
+		if c.isASCII() {
 			cell |= 1<<runeBits | code(c.Content[0])
 		} else {
 			cell |= b.symbol(c.Content, c.Width)
