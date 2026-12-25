@@ -359,8 +359,11 @@ func FuzzTerminalRenderer(f *testing.F) {
 				h = 1 + in.pick(12)
 				if fullscreen {
 					w = 1 + in.pick(40)
-					screen = newFuzzTerminal(w, h, method)
 					r.Resize(w, h)
+					if screen.Bounds() != Rect(0, 0, w, h) { // what is left on a resized screen is not known
+						screen = newFuzzTerminal(w, h, method)
+						screen.Fill(&Cell{Content: "#", Width: 1})
+					}
 				}
 				buf.Resize(w, h)
 				rows = make([]Line, h)
