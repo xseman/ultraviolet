@@ -291,13 +291,16 @@ func (s *TerminalRenderer) step(str string, pen uint32) (to uint32, n int) {
 
 // content returns the content of a cell.
 func (b *codebook) content(c code) string {
-	switch {
+	switch r := c & runeMask; {
 	case c&clusterFlag != 0:
-		return b.clusters[c&runeMask].content
-	case c&runeMask == 0:
+		return b.clusters[r].content
+	case r == 0:
 		return ""
+	case r < utf8.RuneSelf:
+		return string([]byte{byte(r)}) // unlike a rune's, a byte's string is not allocated
+	default:
+		return string(rune(r)) //nolint:gosec // 21 bits
 	}
-	return string(rune(c & runeMask)) //nolint:gosec // 21 bits
 }
 
 // line returns the cells of r.
