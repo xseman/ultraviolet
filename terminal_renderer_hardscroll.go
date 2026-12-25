@@ -72,12 +72,12 @@ func (s *TerminalRenderer) scrolln(newbuf *RenderBuffer, n, top, bot, maxY int) 
 		// Scroll up (forward)
 		v = s.scrollUp(newbuf, n, top, bot, 0, maxY)
 		if !v {
-			s.buf.WriteString(ansi.SetTopBottomMargins(top+1, bot+1))
+			s.writeMargins(top, bot)
 
 			// XXX: How should we handle this in inline mode when not using alternate screen?
 			s.cur.X, s.cur.Y = -1, -1
 			v = s.scrollUp(newbuf, n, top, bot, top, bot)
-			s.buf.WriteString(ansi.SetTopBottomMargins(1, maxY+1))
+			s.writeMargins(0, maxY)
 			s.cur.X, s.cur.Y = -1, -1
 		}
 
@@ -88,12 +88,12 @@ func (s *TerminalRenderer) scrolln(newbuf *RenderBuffer, n, top, bot, maxY int) 
 		// Scroll down (backward)
 		v = s.scrollDown(newbuf, -n, top, bot, 0, maxY)
 		if !v {
-			s.buf.WriteString(ansi.SetTopBottomMargins(top+1, bot+1))
+			s.writeMargins(top, bot)
 
 			// XXX: How should we handle this in inline mode when not using alternate screen?
 			s.cur.X, s.cur.Y = -1, -1
 			v = s.scrollDown(newbuf, -n, top, bot, top, bot)
-			s.buf.WriteString(ansi.SetTopBottomMargins(1, maxY+1))
+			s.writeMargins(0, maxY)
 			s.cur.X, s.cur.Y = -1, -1
 
 			if !v {

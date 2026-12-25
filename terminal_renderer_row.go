@@ -81,9 +81,9 @@ type codebook struct {
 	clusterIDs map[cluster]uint32
 
 	// unsure remembers for the runes met last whether [ansi.WcWidth] measures
-	// them as the terminal may not, see [lineHasDrift]. An entry is the rune
+	// them as the terminal may not, see [row.drifts]. An entry is the rune
 	// shifted left by one, the lowest bit the answer.
-	unsure [256]uint32
+	unsure [1024]uint32
 	// unsureClusters is the same for each of clusters.
 	unsureClusters []bool
 }
@@ -270,6 +270,7 @@ func sameColor(a, b color.Color) bool {
 // read sets the cells of r to those of l, blank past its end.
 func (b *codebook) read(r *row, l Line) {
 	l = l[:min(len(l), len(r.cells))]
+	cells := r.cells[:len(l)]
 	last := &EmptyCell // the last cell with a pen, and its pen
 	var ink code
 	for x := range l {
@@ -291,7 +292,7 @@ func (b *codebook) read(r *row, l Line) {
 		} else {
 			cell |= b.symbol(c.Content, c.Width)
 		}
-		r.cells[x] = cell
+		cells[x] = cell
 	}
 	for x := len(l); x < len(r.cells); x++ {
 		r.cells[x] = emptyCode

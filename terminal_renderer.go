@@ -1150,7 +1150,7 @@ func (s *TerminalRenderer) reanchorWideLine() {
 	// already taken it. An absolute move cancels it and lands on a column the
 	// model can name, so clamp into the line and record that.
 	x := min(s.cur.X, s.width-1)
-	_, _ = s.buf.WriteString(ansi.CursorPosition(x+1, s.cur.Y+1))
+	_, _ = s.buf.Write(appendCUP(s.buf.AvailableBuffer(), x, s.cur.Y))
 	s.cur.X = x
 	s.atPhantom = false
 }
@@ -1698,6 +1698,15 @@ func appendCUP(b []byte, x, y int) []byte {
 		b = strconv.AppendInt(b, int64(x+1), 10)
 	}
 	return append(b, 'H')
+}
+
+// writeMargins makes the rows from top to bot scroll [ansi.SetTopBottomMargins].
+func (s *TerminalRenderer) writeMargins(top, bot int) {
+	seq := append(s.buf.AvailableBuffer(), "\x1b["...)
+	seq = strconv.AppendInt(seq, int64(top+1), 10)
+	seq = append(seq, ';')
+	seq = strconv.AppendInt(seq, int64(bot+1), 10)
+	_, _ = s.buf.Write(append(seq, 'r'))
 }
 
 // appendRepeat appends c n times.
