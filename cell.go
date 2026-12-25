@@ -413,6 +413,9 @@ func StyleDiff(from, to *Style) string {
 	return b.String()
 }
 
+// colorEqual reports whether a terminal shows c and o as one color. The first
+// 16 palette colors are the terminal theme's, so one of them equals only
+// itself, whatever RGB value it has by default.
 func colorEqual(c, o color.Color) bool {
 	if c == nil && o == nil {
 		return true
@@ -423,9 +426,28 @@ func colorEqual(c, o color.Color) bool {
 	if sameValue(c, o) {
 		return true
 	}
+	if ci, oi := themeColor(c), themeColor(o); ci >= 0 || oi >= 0 {
+		return ci == oi
+	}
 	cr, cg, cb, ca := c.RGBA()
 	or, og, ob, oa := o.RGBA()
 	return cr == or && cg == og && cb == ob && ca == oa
+}
+
+// themeColor returns the palette index of a color the terminal's theme sets,
+// or -1 for any other color.
+func themeColor(c color.Color) int {
+	switch c := c.(type) {
+	case ansi.BasicColor:
+		if c < 16 {
+			return int(c)
+		}
+	case ansi.IndexedColor:
+		if c < 16 {
+			return int(c)
+		}
+	}
+	return -1
 }
 
 // sameValue reports c and o as one value of a color type the SGR parser
