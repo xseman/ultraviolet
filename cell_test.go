@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestConvertStyle(t *testing.T) {
@@ -745,5 +746,31 @@ func TestStyleDiff(t *testing.T) {
 				t.Errorf("StyleDiff() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// A theme sets the first 16 palette colors, so bright white over the white of
+// the color cube has to be written, though both are #ffffff by default.
+func TestColorEqualThemeColors(t *testing.T) {
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	for _, tc := range []struct {
+		a, b color.Color
+		want bool
+	}{
+		{ansi.BrightWhite, ansi.IndexedColor(231), false},
+		{ansi.BrightWhite, white, false},
+		{ansi.IndexedColor(15), white, false},
+		{ansi.IndexedColor(15), ansi.BrightWhite, true},
+		{ansi.IndexedColor(231), white, true},
+		{ansi.IndexedColor(231), ansi.IndexedColor(231), true},
+		{ansi.Red, ansi.BrightRed, false},
+		{ansi.Black, nil, false},
+	} {
+		if got := colorEqual(tc.a, tc.b); got != tc.want {
+			t.Errorf("colorEqual(%#v, %#v) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+		if got := colorEqual(tc.b, tc.a); got != tc.want {
+			t.Errorf("colorEqual(%#v, %#v) = %v, want %v", tc.b, tc.a, got, tc.want)
+		}
 	}
 }
