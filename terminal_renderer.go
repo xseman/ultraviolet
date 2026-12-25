@@ -611,6 +611,39 @@ func (s *TerminalRenderer) putAttrCell(cell code) {
 	}
 }
 
+// putCells draws cells one after another, as [TerminalRenderer.putCell] does.
+func (s *TerminalRenderer) putCells(line []code) {
+	for len(line) > 0 {
+		// Before the last column nothing wraps, so runes of one column in the
+		// same pen go out together.
+		n, look := 0, line[0]&^runeMask
+		if look&symbolMask == 1<<runeBits && !s.atPhantom {
+			end := min(len(line), s.width-1-s.cur.X)
+			for n < end && line[n]&^runeMask == look {
+				n++
+			}
+		}
+		if n == 0 {
+			s.putCell(line[0])
+			line = line[1:]
+			continue
+		}
+
+		s.updatePen(look.pen())
+		s.buf.Grow(n * utf8.UTFMax)
+		seq := s.buf.AvailableBuffer()
+		for _, c := range line[:n] {
+			if r := rune(c & runeMask); r != 0 {
+				seq = utf8.AppendRune(seq, r)
+			}
+		}
+		_, _ = s.buf.Write(seq)
+		s.paint(s.cur.Y, s.cur.X, s.cur.X+n)
+		s.cur.X += n
+		line = line[n:]
+	}
+}
+
 // putCellLR draws a cell at the lower right corner of the screen.
 func (s *TerminalRenderer) putCellLR(cell code) {
 	// Optimize for the lower right corner cell.
@@ -687,32 +720,29 @@ func (s *TerminalRenderer) penStep(from, to uint32) (step penStep) {
 // Returns whether the cursor is at the end of interval or somewhere in the
 // middle.
 func (s *TerminalRenderer) emitRange(newbuf *RenderBuffer, line []code, n int) (eoi bool) {
+	line = line[:n]
 	hasECH := s.caps.Contains(capECH)
 	hasREP := s.caps.Contains(capREP)
 	if !hasECH && !hasREP {
-		for _, c := range line[:n] {
-			s.putCell(c)
-		}
+		s.putCells(line)
 		return false
 	}
 
-	for line = line[:n]; len(line) > 0; {
-		for len(line) > 1 && line[0] != line[1] {
-			s.putCell(line[0])
-			line = line[1:]
-		}
-
-		cell0 := line[0]
-		if len(line) == 1 {
-			s.putCell(cell0)
-			return false
-		}
-
-		count := 2
-		for count < len(line) && line[count] == cell0 {
+	// Neither sequence is shorter than minRun cells.
+	const minRun = len("\x1b[5b") + 1
+	for start := 0; start+minRun <= len(line); {
+		cell0 := line[start]
+		count := 1
+		for start+count < len(line) && line[start+count] == cell0 {
 			count++
 		}
+		if count < minRun {
+			start += count
+			continue
+		}
 
+		s.putCells(line[:start])
+		line, start = line[start:], 0
 		if hasECH && count > csiLen(count)+cupLen(s.cur.X+count, s.cur.Y) && s.book.canClear(cell0) { //nolint:nestif
 			s.updatePen(cell0.pen())
 			s.writeCSI(count, 'X') // [ansi.ECH]
@@ -747,14 +777,12 @@ func (s *TerminalRenderer) emitRange(newbuf *RenderBuffer, line []code, n int) (
 				s.putCell(cell0)
 			}
 		} else {
-			for range count {
-				s.putCell(cell0)
-			}
+			s.putCells(line[:count])
 		}
-
 		line = line[count:]
 	}
 
+	s.putCells(line)
 	return false
 }
 
@@ -872,7 +900,7 @@ func (s *TerminalRenderer) paintLine(newbuf *RenderBuffer, y int, force bool) {
 	// the model and that this render did not disturb (see
 	// [TerminalRenderer.damage]) is already on screen as is. Without this,
 	// every touched row holding a wide cell is rewritten on every frame.
-	if !force && (!drift || !s.damaged[y]) && (was == next || slices.Equal(was.cells, next.cells)) {
+	if !force && (!drift || !s.damaged[y]) && (was == next || was.hash == next.hash && slices.Equal(was.cells, next.cells)) {
 		return
 	}
 	switch {
@@ -922,9 +950,7 @@ func (s *TerminalRenderer) repaintLine(newbuf *RenderBuffer, y int) {
 	for last >= 0 && (newLine[last].isWidePlaceholder() || newLine[last] == blank) {
 		last--
 	}
-	for _, c := range newLine[:last+1] {
-		s.putCell(c)
-	}
+	s.putCells(newLine[:last+1])
 
 	// Adopt the new line as the model of what is on screen. The clipped tail
 	// was never painted, so the model records it as blank: claiming otherwise
@@ -1766,8 +1792,8 @@ func (s *TerminalRenderer) appendRelativeMove(seq []byte, newbuf *RenderBuffer, 
 		}
 
 		// If we have no attribute and style changes, overwrite is cheaper.
-		if overwrite && newbuf != nil && ty >= 0 {
-			if over, ok := s.appendCells(seq, newbuf, fx, ty, n, min(cost, csiLen(n))); ok {
+		if overwrite && newbuf != nil && fx >= 0 && ty >= 0 {
+			if over, ok := s.appendCells(seq, fx, ty, n, min(cost, csiLen(n))); ok {
 				return over, fx
 			}
 		}
@@ -1806,22 +1832,26 @@ func (s *TerminalRenderer) appendRelativeMove(seq []byte, newbuf *RenderBuffer, 
 	return append(seq, column), -1
 }
 
-// appendCells appends the content of the n cells at x, y, which moves the cursor
-// over them, if that takes less than limit bytes and no other pen than the
-// cursor has.
-func (s *TerminalRenderer) appendCells(seq []byte, newbuf *RenderBuffer, x, y, n, limit int) (_ []byte, ok bool) {
-	was := len(seq)
-	pen := &s.book.pens[s.cur.pen]
-	for i := 0; i < n; i++ {
-		cell := newbuf.CellAt(x+i, y)
-		if cell == nil || cell.Width <= 0 {
+// appendCells appends the content of the n cells of the frame at x, y, which
+// moves the cursor over them, if that takes less than limit bytes and no other
+// pen than the cursor has.
+func (s *TerminalRenderer) appendCells(seq []byte, x, y, n, limit int) (_ []byte, ok bool) {
+	limit += len(seq)
+	for _, c := range s.frame[y].cells[x : x+n] {
+		if c.isWidePlaceholder() {
 			continue
 		}
-		if len(seq)-was+len(cell.Content) >= limit || !cell.Style.Equal(&pen.Style) || !cell.Link.Equal(&pen.Link) {
+		if c.pen() != s.cur.pen {
 			return nil, false
 		}
-		seq = append(seq, cell.Content...)
-		i += cell.Width - 1
+		if symbol := c & runeMask; c&clusterFlag != 0 {
+			seq = append(seq, s.book.clusters[symbol].content...)
+		} else if symbol != 0 {
+			seq = utf8.AppendRune(seq, rune(symbol))
+		}
+		if len(seq) >= limit {
+			return nil, false
+		}
 	}
 	return seq, true
 }

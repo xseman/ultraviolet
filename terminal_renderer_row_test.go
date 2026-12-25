@@ -1,0 +1,168 @@
+package uv
+
+import (
+	"bytes"
+	"fmt"
+	"image/color"
+	"io"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
+)
+
+// A set line stays as it was given: another row or the renderer may hold it.
+func TestRenderBufferLeavesSetLine(t *testing.T) {
+	x := &Cell{Content: "x", Width: 1}
+	for name, write := range map[string]func(b *RenderBuffer){
+		"SetCell":        func(b *RenderBuffer) { b.SetCell(1, 1, x) },
+		"Fill":           func(b *RenderBuffer) { b.Fill(x) },
+		"FillArea":       func(b *RenderBuffer) { b.FillArea(x, Rect(1, 0, 2, 3)) },
+		"Clear":          func(b *RenderBuffer) { b.Clear() },
+		"ClearArea":      func(b *RenderBuffer) { b.ClearArea(Rect(1, 1, 1, 1)) },
+		"InsertLine":     func(b *RenderBuffer) { b.InsertLine(0, 1, x) },
+		"DeleteLine":     func(b *RenderBuffer) { b.DeleteLine(0, 1, x) },
+		"InsertLineArea": func(b *RenderBuffer) { b.InsertLineArea(0, 1, x, Rect(1, 0, 2, 3)) },
+		"DeleteLineArea": func(b *RenderBuffer) { b.DeleteLineArea(0, 1, x, Rect(1, 0, 2, 3)) },
+		"InsertCell":     func(b *RenderBuffer) { b.InsertCell(1, 1, 1, x) },
+		"DeleteCell":     func(b *RenderBuffer) { b.DeleteCell(1, 1, 1, x) },
+		"narrower":       func(b *RenderBuffer) { b.Resize(2, 3) },
+		"wider":          func(b *RenderBuffer) { b.Resize(6, 3) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			line := NewLine(4)
+			for i := range line {
+				line[i].Content = string(rune('a' + i))
+			}
+			want := slices.Clone(line)
+			b := NewRenderBuffer(4, 3)
+			for y := range 3 {
+				b.SetLine(y, line)
+			}
+
+			write(b)
+			b.SetCell(1, 1, x) // a row that was moved, too
+
+			if !slices.Equal(line, want) {
+				t.Errorf("the line is now %q", line)
+			}
+		})
+	}
+}
+
+// Every frame below has colors, links and clusters never seen before. The
+// codebook lets go of the old ones, and the terminal still shows the frame.
+func TestRendererTrimsCodebook(t *testing.T) {
+	const w, h = 40, 10
+	var out bytes.Buffer
+	r := NewTerminalRenderer(&out, []string{"TERM=xterm-256color"})
+	r.SetColorProfile(colorprofile.TrueColor)
+	r.SetGraphemeWidth(true)
+	r.SetFullscreen(true)
+	r.Resize(w, h)
+	buf := NewRenderBuffer(w, h)
+	screen := newFuzzTerminal(w, h, ansi.GraphemeWidth)
+
+	for frame := range 100 {
+		for i := range w * h / 2 { // the lower half stays from frame to frame
+			n := uint8(i)
+			c := Cell{Content: fmt.Sprintf("e%c", 0x300+(frame*7+i)%0x50), Width: 1}
+			c.Style.Fg = color.RGBA{R: n, G: uint8(frame), B: uint8(i >> 8), A: 255}
+			if i%50 == 0 {
+				c.Link.URL = fmt.Sprintf("https://%d/%d", frame, i)
+			}
+			if frame == 0 {
+				buf.SetCell(i%w, h/2+i/w, &c)
+			}
+			buf.SetCell(i%w, i/w, &c)
+		}
+		r.Render(buf)
+		if err := r.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := screen.write(out.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+
+		for y := range h {
+			for x := range w {
+				if got, want := screen.CellAt(x, y), buf.CellAt(x, y); !sameVisible(got, want) {
+					t.Fatalf("frame %d: cell %d,%d shows %+v, not %+v", frame, x, y, got, want)
+				}
+			}
+		}
+	}
+	if n := len(r.book.pens); n > maxPens+w*h {
+		t.Errorf("the codebook holds %d pens", n)
+	}
+}
+
+// scrollFrames returns frames of a 200x50 listing in several colors that moves
+// up by three rows a frame.
+func scrollFrames(n int) []string {
+	frames := make([]string, n)
+	var b strings.Builder
+	for k := range n {
+		b.Reset()
+		for y := range 50 {
+			i := (3*k + y) % (3 * n)
+			fmt.Fprintf(&b, "\x1b[38;5;244m%4d │\x1b[m \x1b[38;2;200;120;%dmfunc\x1b[m \x1b[1mstep%d\x1b[m(ctx, %q)%s\n",
+				i, i%256, i*i, strings.Repeat("ab", i%40), strings.Repeat(" ", 200))
+		}
+		frames[k] = b.String()
+	}
+	return frames
+}
+
+// The frames of two programs whose rows come as parsed lines, which a caller
+// that caches them hands over again and again, against the rows that changed
+// being drawn into the buffer each time.
+func BenchmarkRenderLines(b *testing.B) {
+	const w, h = 200, 50
+	for name, frames := range map[string][]string{"typing": typingFrames(64), "scroll": scrollFrames(64)} {
+		rows := make([][]string, len(frames))
+		parsed := map[string]Line{}
+		for i, frame := range frames {
+			rows[i] = strings.Split(frame, "\n")[:h]
+			for _, row := range rows[i] {
+				if parsed[row] == nil {
+					buf := NewScreenBuffer(w, 1)
+					NewStyledString(row).Draw(buf, buf.Bounds())
+					parsed[row] = buf.Lines[0]
+				}
+			}
+		}
+
+		for _, mode := range []string{"set", "draw"} {
+			b.Run(name+"/"+mode, func(b *testing.B) {
+				r := NewTerminalRenderer(io.Discard, []string{"TERM=xterm-256color"})
+				r.SetFullscreen(true)
+				r.SetScrollOptim(true)
+				r.Resize(w, h)
+				buf := NewScreenBuffer(w, h)
+				was := make([]string, h)
+				b.ReportAllocs()
+				for i := 0; b.Loop(); i++ {
+					for y, row := range rows[i%len(rows)] {
+						if row == was[y] {
+							continue
+						}
+						was[y] = row
+						if mode == "set" {
+							buf.SetLine(y, parsed[row])
+						} else {
+							NewStyledString(row).Draw(buf, Rect(0, y, w, 1))
+						}
+					}
+					r.Render(buf.RenderBuffer)
+					if err := r.Flush(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
