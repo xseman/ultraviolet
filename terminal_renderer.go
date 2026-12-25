@@ -3,9 +3,10 @@ package uv
 import (
 	"bytes"
 	"errors"
-	"hash/maphash"
 	"io"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -69,7 +70,7 @@ func (v capabilities) Contains(c capabilities) bool {
 
 // cursor represents a terminal cursor.
 type cursor struct {
-	Cell
+	pen uint32 // what it draws with, see [codebook]
 	Position
 }
 
@@ -138,35 +139,46 @@ func (v tFlag) Contains(c tFlag) bool {
 // The renderer is not thread-safe, the caller must protect the renderer when
 // using it from multiple goroutines.
 type TerminalRenderer struct {
-	w                io.Writer
-	buf              *bytes.Buffer // buffer for writing to the screen
-	curbuf           *RenderBuffer // the current buffer
-	tabs             *TabStops
-	hasher           maphash.Hash
-	oldhash, newhash []uint64     // the old and new hash values for each line
-	hashtab          []hashmap    // the hashmap table
-	oldnum           []int        // old indices from previous hash
-	cur, saved       cursor       // the current and saved cursors
-	flags            tFlag        // terminal writer flags.
-	method           ansi.Method  // the width method used to measure cell width
-	term             string       // the terminal type
-	clear            bool         // whether to force clear the screen
-	caps             capabilities // terminal control sequence capabilities
-	atPhantom        bool         // whether the cursor is out of bounds and at a phantom cell
-	noWrapLine       bool         // whether autowrap is off for the line currently being repainted
-	driftRows        []bool       // rows holding a cell the terminal may measure differently
-	termW, termH     int          // the size [TerminalRenderer.Resize] was last told
-	termResized      bool         // whether the terminal changed size since the last render
-	damaged          []bool       // rows this render disturbed itself, see [TerminalRenderer.damage]
-	painted          [][]span     // the cells of each row this render changed, see [TerminalRenderer.Painted]
-	logger           Logger       // The logger used for debugging.
+	w            io.Writer
+	buf          *bytes.Buffer // buffer for writing to the screen
+	tabs         *TabStops
+	moveBufs     [2][]byte    // the shortest cursor movement so far and the one tried
+	hashtab      []hashmap    // the hashmap table
+	oldnum       []int        // old indices from previous hash
+	cur, saved   cursor       // the current and saved cursors
+	flags        tFlag        // terminal writer flags.
+	method       ansi.Method  // the width method used to measure cell width
+	term         string       // the terminal type
+	clear        bool         // whether to force clear the screen
+	caps         capabilities // terminal control sequence capabilities
+	atPhantom    bool         // whether the cursor is out of bounds and at a phantom cell
+	noWrapLine   bool         // whether autowrap is off for the line currently being repainted
+	driftRows    []bool       // rows holding a cell the terminal may measure differently
+	termW, termH int          // the size [TerminalRenderer.Resize] was last told
+	termResized  bool         // whether the terminal changed size since the last render
+	damaged      []bool       // rows this render disturbed itself, see [TerminalRenderer.damage]
+	painted      [][]span     // the cells of each row this render changed, see [TerminalRenderer.Painted]
+	logger       Logger       // The logger used for debugging.
 
-	// hashed is the buffer newhash holds a hash of every line of, as the last
-	// render drew it. The screen holds those lines too, except a wide cell
-	// clipped at the margin, which the model keeps blank and which can at
-	// most change the scroll picked. Nil after a render that did not run the
-	// scroll optimizer.
-	hashed *RenderBuffer
+	// screen is the model of the screen, a row for each of its lines, width
+	// columns wide.
+	screen []*row
+	width  int
+
+	// frame is the rows of frameOf, the buffer rendered last, as that render
+	// read them. A row of it the application did not touch since is not read
+	// again.
+	frame   []*row
+	frameOf *RenderBuffer
+
+	book   codebook
+	booked int                // how much book held when it was last trimmed
+	rows   []*row             // every row there is
+	free   []*row             // the rows nothing uses
+	lines  map[*Cell]*row     // the rows read from set lines, by the first cell of the line
+	blank  *row               // the last row of blanks asked for
+	steps  map[uint64]penStep // how to get from one pen to another, see [TerminalRenderer.updatePen]
+	erased []code             // what [TerminalRenderer.transformLine] left of a row it erased the start of
 
 	// profile is the color profile to use when downsampling colors. This is
 	// used to determine the appropriate color the terminal can display.
@@ -190,9 +202,11 @@ func NewTerminalRenderer(w io.Writer, env []string) (s *TerminalRenderer) {
 	s.buf = new(bytes.Buffer)
 	s.term = Environ(env).Getenv("TERM")
 	s.caps = xtermCaps(s.term)
-	s.cur = cursor{Cell: EmptyCell, Position: Pos(-1, -1)} // start at -1 to force a move
+	s.cur = cursor{Position: Pos(-1, -1)} // start at -1 to force a move
 	s.saved = s.cur
-	s.oldhash, s.newhash = nil, nil
+	s.book = newCodebook()
+	s.lines = make(map[*Cell]*row)
+	s.steps = make(map[uint64]penStep)
 	return
 }
 
@@ -206,6 +220,7 @@ func (s *TerminalRenderer) SetLogger(logger Logger) {
 // is used to determine the appropriate color the terminal can display.
 func (s *TerminalRenderer) SetColorProfile(profile colorprofile.Profile) {
 	s.profile = profile
+	clear(s.steps)
 }
 
 // SetScrollOptim sets whether to use hard scroll optimizations.
@@ -414,8 +429,8 @@ func (s *TerminalRenderer) moveCursor(newbuf *RenderBuffer, x, y int, overwrite 
 		_ = s.buf.WriteByte('\r')
 		s.cur.X, s.cur.Y = 0, 0
 	}
-	seq, from := moveCursor(s, newbuf, x, y, overwrite)
-	_, _ = s.buf.WriteString(seq)
+	seq, from := s.shortestMove(newbuf, x, y, overwrite)
+	_, _ = s.buf.Write(seq)
 	if from >= 0 {
 		s.paint(y, from, x)
 	}
@@ -429,10 +444,7 @@ func (s *TerminalRenderer) moveCursor(newbuf *RenderBuffer, x, y int, overwrite 
 func (s *TerminalRenderer) move(newbuf *RenderBuffer, x, y int) {
 	// XXX: Make sure we use the max height and width of the buffer in case
 	// we're in the middle of a resize operation.
-	var width, height int
-	if s.curbuf != nil {
-		width, height = s.curbuf.Width(), s.curbuf.Height()
-	}
+	width, height := s.width, len(s.screen)
 	if newbuf != nil {
 		width = max(newbuf.Width(), width)
 		height = max(newbuf.Height(), height)
@@ -448,10 +460,8 @@ func (s *TerminalRenderer) move(newbuf *RenderBuffer, x, y int) {
 	// Some move operations such as [ansi.LF] can apply styles to the new
 	// cursor position, thus, we need to reset the styles before moving the
 	// cursor.
-	blank := s.clearBlank()
-	resetPen := y != s.cur.Y && !blank.Equal(&EmptyCell)
-	if resetPen {
-		s.updatePen(nil)
+	if y != s.cur.Y {
+		s.updatePen(0)
 	}
 
 	// Reset wrap around (phantom cursor) state
@@ -521,54 +531,6 @@ func cellEqual(a, b *Cell) bool {
 	return a.Equal(b)
 }
 
-// asciiContent holds the content of every one-byte ASCII cell, so the model of
-// the screen keeps those, nearly every cell of a frame, without allocating.
-var asciiContent = func() (t [utf8.RuneSelf]string) {
-	var all [utf8.RuneSelf]byte
-	for i := range all {
-		all[i] = byte(i)
-	}
-	s := string(all[:])
-	for i := range t {
-		t[i] = s[i : i+1]
-	}
-	return t
-}()
-
-// ownContent returns s in memory of its own. A cell drawn from a styled string
-// holds a substring of the whole frame, so a cell of the model of the screen
-// that kept it would keep that frame alive for as long as the screen shows the
-// cell.
-func ownContent(s string) string {
-	if len(s) == 1 && s[0] < utf8.RuneSelf {
-		return asciiContent[s[0]]
-	}
-	return strings.Clone(s)
-}
-
-// adoptCells copies src into dst, a line of the model of the screen, giving
-// each cell whose content changed a copy of its own (see [ownContent]). A cell
-// whose content is unchanged keeps the copy it has.
-func adoptCells(dst, src Line) {
-	for i := range min(len(dst), len(src)) {
-		content := dst[i].Content
-		dst[i] = src[i]
-		if content != dst[i].Content {
-			content = ownContent(dst[i].Content)
-		}
-		dst[i].Content = content
-	}
-}
-
-// adoptCell sets cell x of l, a line of the model of the screen, to c, with
-// its content copied as [adoptCells] does.
-func adoptCell(l Line, x int, c *Cell) {
-	l.Set(x, c)
-	if x >= 0 && x < len(l) {
-		l[x].Content = ownContent(l[x].Content)
-	}
-}
-
 // putCell draws a cell at the current cursor position.
 //
 // The lower right corner is written with autowrap off, since a pending wrap
@@ -576,14 +538,13 @@ func adoptCell(l Line, x int, c *Cell) {
 // cluster is the exception: with autowrap off the terminal never advances past
 // the margin and reads the combining codepoints as belonging to the cell to the
 // left, so the cluster keeps autowrap on and the wrap is cancelled after.
-func (s *TerminalRenderer) putCell(newbuf *RenderBuffer, cell *Cell) {
-	width, height := newbuf.Width(), newbuf.Height()
-	atMargin := s.cur.X == width-1 && !s.noWrapLine
-	lowerRight := atMargin && s.flags.Contains(tFullscreen) && s.cur.Y == height-1
+func (s *TerminalRenderer) putCell(cell code) {
+	atMargin := s.cur.X == s.width-1 && !s.noWrapLine
+	lowerRight := atMargin && s.flags.Contains(tFullscreen) && s.cur.Y == len(s.screen)-1
 
 	// Only the corner cell can care, so the cluster is measured only there.
-	if lowerRight && cell != nil && utf8.RuneCountInString(cell.Content) > 1 {
-		s.putAttrCell(newbuf, cell)
+	if lowerRight && cell&clusterFlag != 0 && utf8.RuneCountInString(s.book.clusters[cell&runeMask].content) > 1 {
+		s.putAttrCell(cell)
 		// The cluster kept autowrap on so it landed whole, which leaves the
 		// cursor pending wrap. On the last row there is no next row to wrap
 		// onto, so the next print scrolls the screen instead. Cancel it here
@@ -597,9 +558,9 @@ func (s *TerminalRenderer) putCell(newbuf *RenderBuffer, cell *Cell) {
 	}
 
 	if lowerRight {
-		s.putCellLR(newbuf, cell)
+		s.putCellLR(cell)
 	} else {
-		s.putAttrCell(newbuf, cell)
+		s.putAttrCell(cell)
 	}
 }
 
@@ -615,8 +576,8 @@ func (s *TerminalRenderer) wrapCursor() {
 	}
 }
 
-func (s *TerminalRenderer) putAttrCell(newbuf *RenderBuffer, cell *Cell) {
-	if cell != nil && cell.Width == 0 {
+func (s *TerminalRenderer) putAttrCell(cell code) {
+	if cell.isWidePlaceholder() {
 		// XXX: Zero width cells are special and should not be written to the
 		// screen no matter what other attributes they have.
 		// Zero width cells are used for wide characters that are split into
@@ -631,29 +592,32 @@ func (s *TerminalRenderer) putAttrCell(newbuf *RenderBuffer, cell *Cell) {
 		s.atPhantom = false
 	}
 
-	s.updatePen(cell)
-	cellWidth := 1
-	if cell == nil {
-		_ = s.buf.WriteByte(' ')
-	} else {
-		_, _ = s.buf.WriteString(cell.Content)
-		cellWidth = cell.Width
+	s.updatePen(cell.pen())
+	cellWidth := s.book.width(cell)
+	switch symbol := cell & runeMask; {
+	case cell&clusterFlag != 0:
+		_, _ = s.buf.WriteString(s.book.clusters[symbol].content)
+	case symbol == 0: // no content
+	case symbol < utf8.RuneSelf:
+		_ = s.buf.WriteByte(byte(symbol))
+	default:
+		_, _ = s.buf.WriteRune(rune(symbol))
 	}
 	s.paint(s.cur.Y, s.cur.X, s.cur.X+cellWidth)
 
 	s.cur.X += cellWidth
-	if s.cur.X >= newbuf.Width() {
+	if s.cur.X >= s.width {
 		s.atPhantom = true
 	}
 }
 
 // putCellLR draws a cell at the lower right corner of the screen.
-func (s *TerminalRenderer) putCellLR(newbuf *RenderBuffer, cell *Cell) {
+func (s *TerminalRenderer) putCellLR(cell code) {
 	// Optimize for the lower right corner cell.
 	curX := s.cur.X
 	if !cell.isWidePlaceholder() {
 		_, _ = s.buf.WriteString(ansi.ResetModeAutoWrap)
-		s.putAttrCell(newbuf, cell)
+		s.putAttrCell(cell)
 		// Writing to lower-right corner cell should not wrap.
 		s.atPhantom = false
 		s.cur.X = curX
@@ -661,49 +625,60 @@ func (s *TerminalRenderer) putCellLR(newbuf *RenderBuffer, cell *Cell) {
 	}
 }
 
+// penStep is what takes the cursor from one pen to another.
+type penStep struct {
+	seq string
+	// pen is the one the cursor has after. A style or link that looks the same
+	// in the color profile is not taken over.
+	pen uint32
+}
+
+// maxPenSteps bounds [TerminalRenderer.steps].
+const maxPenSteps = 4096
+
 // updatePen updates the cursor pen styles.
-func (s *TerminalRenderer) updatePen(cell *Cell) {
-	if cell == nil {
-		cell = &EmptyCell
+func (s *TerminalRenderer) updatePen(pen uint32) {
+	if pen == s.cur.pen {
+		return
 	}
+
+	key := uint64(s.cur.pen)<<32 | uint64(pen)
+	step, ok := s.steps[key]
+	if !ok {
+		step = s.penStep(s.cur.pen, pen)
+		if len(s.steps) >= maxPenSteps {
+			clear(s.steps)
+		}
+		s.steps[key] = step
+	}
+	_, _ = s.buf.WriteString(step.seq)
+	s.cur.pen = step.pen
+}
+
+// penStep works out how to get from one pen to another.
+func (s *TerminalRenderer) penStep(from, to uint32) (step penStep) {
+	was, next := s.book.pens[from], s.book.pens[to]
 
 	// Downsample pen when we don't have a [colorprofile.TrueColor],
 	// otherwise, use the original style.
-	newStyle := ConvertStyle(cell.Style, s.profile)
-	newLink := ConvertLink(cell.Link, s.profile)
-	oldStyle := ConvertStyle(s.cur.Style, s.profile)
-	oldLink := ConvertLink(s.cur.Link, s.profile)
+	newStyle := ConvertStyle(next.Style, s.profile)
+	newLink := ConvertLink(next.Link, s.profile)
+	oldStyle := ConvertStyle(was.Style, s.profile)
+	oldLink := ConvertLink(was.Link, s.profile)
 
 	if !newStyle.Equal(&oldStyle) {
-		seq := newStyle.Diff(&oldStyle)
-		if newStyle.IsZero() && len(seq) > len(ansi.ResetStyle) {
-			seq = ansi.ResetStyle
+		step.seq = newStyle.Diff(&oldStyle)
+		if newStyle.IsZero() && len(step.seq) > len(ansi.ResetStyle) {
+			step.seq = ansi.ResetStyle
 		}
-		_, _ = s.buf.WriteString(seq)
-		s.cur.Style = cell.Style // Copy the original style
+		was.Style = next.Style // Copy the original style
 	}
 	if !newLink.Equal(&oldLink) {
-		_, _ = s.buf.WriteString(ansi.SetHyperlink(newLink.URL, newLink.Params))
-		s.cur.Link = cell.Link // Copy the original link
+		step.seq += ansi.SetHyperlink(newLink.URL, newLink.Params)
+		was.Link = next.Link // Copy the original link
 	}
-}
-
-// canClearWith checks whether the given cell can be used by clearing commands
-// like [ansi.EL] to clear the screen. It tests if a cell is empty i.e. space
-// or blank and doesn't include any bad style attributes such as [AttrReverse].
-func canClearWith(c *Cell) bool {
-	if c == nil {
-		return true
-	}
-	if c.Width != 1 || len(c.Content) != 1 || c.Content != " " {
-		return false
-	}
-	// NOTE: This assumes that the terminal supports bce terminfo capability
-	// which all xterm-compatible terminals and terminals that use xterm*
-	// terminal types do.
-	return c.Style.Underline == UnderlineNone &&
-		c.Style.Attrs&^(AttrBold|AttrFaint|AttrItalic|AttrBlink|AttrRapidBlink) == 0 &&
-		c.Link.IsZero()
+	step.pen = s.book.pen(&was.Style, &was.Link)
+	return step
 }
 
 // emitRange emits a range of cells to the buffer. It it equivalent to calling
@@ -711,82 +686,73 @@ func canClearWith(c *Cell) bool {
 // [ansi.ECH] and [ansi.REP].
 // Returns whether the cursor is at the end of interval or somewhere in the
 // middle.
-func (s *TerminalRenderer) emitRange(newbuf *RenderBuffer, line Line, n int) (eoi bool) {
+func (s *TerminalRenderer) emitRange(newbuf *RenderBuffer, line []code, n int) (eoi bool) {
 	hasECH := s.caps.Contains(capECH)
 	hasREP := s.caps.Contains(capREP)
-	if hasECH || hasREP { //nolint:nestif
-		for n > 0 {
-			var count int
-			for n > 1 && !cellEqual(line.At(0), line.At(1)) {
-				s.putCell(newbuf, line.At(0))
-				line = line[1:]
-				n--
-			}
-
-			cell0 := line[0]
-			if n == 1 {
-				s.putCell(newbuf, &cell0)
-				return false
-			}
-
-			count = 2
-			for count < n && cellEqual(line.At(count), &cell0) {
-				count++
-			}
-
-			ech := ansi.EraseCharacter(count)
-			cup := ansi.CursorPosition(s.cur.X+count, s.cur.Y)
-			rep := ansi.RepeatPreviousCharacter(count)
-			if hasECH && count > len(ech)+len(cup) && canClearWith(&cell0) {
-				s.updatePen(&cell0)
-				_, _ = s.buf.WriteString(ech)
-				s.paint(s.cur.Y, s.cur.X, s.cur.X+count)
-
-				// If this is the last cell, we don't need to move the cursor.
-				if count < n {
-					s.move(newbuf, s.cur.X+count, s.cur.Y)
-				} else {
-					return true // cursor in the middle
-				}
-			} else if hasREP && count > len(rep) &&
-				(len(cell0.Content) == 1 && cell0.Content[0] >= ansi.US && cell0.Content[0] < ansi.DEL) {
-				// We only support ASCII characters. Most terminals will handle
-				// non-ASCII characters correctly, but some might not, ahem xterm.
-				//
-				// NOTE: [ansi.REP] only repeats the last rune and won't work
-				// if the last cell contains multiple runes.
-
-				wrapPossible := s.cur.X+count >= newbuf.Width()
-				repCount := count
-				if wrapPossible {
-					repCount--
-				}
-
-				s.updatePen(&cell0)
-				s.putCell(newbuf, &cell0)
-				repCount-- // cell0 is a single width cell ASCII character
-
-				_, _ = s.buf.WriteString(ansi.RepeatPreviousCharacter(repCount))
-				s.paint(s.cur.Y, s.cur.X, s.cur.X+repCount)
-				s.cur.X += repCount
-				if wrapPossible {
-					s.putCell(newbuf, &cell0)
-				}
-			} else {
-				for i := 0; i < count; i++ {
-					s.putCell(newbuf, line.At(i))
-				}
-			}
-
-			line = line[clamp(count, 0, len(line)):]
-			n -= count
+	if !hasECH && !hasREP {
+		for _, c := range line[:n] {
+			s.putCell(c)
 		}
-
 		return false
 	}
 
-	for i := 0; i < n; i++ {
-		s.putCell(newbuf, line.At(i))
+	for line = line[:n]; len(line) > 0; {
+		for len(line) > 1 && line[0] != line[1] {
+			s.putCell(line[0])
+			line = line[1:]
+		}
+
+		cell0 := line[0]
+		if len(line) == 1 {
+			s.putCell(cell0)
+			return false
+		}
+
+		count := 2
+		for count < len(line) && line[count] == cell0 {
+			count++
+		}
+
+		if hasECH && count > csiLen(count)+cupLen(s.cur.X+count, s.cur.Y) && s.book.canClear(cell0) { //nolint:nestif
+			s.updatePen(cell0.pen())
+			s.writeCSI(count, 'X') // [ansi.ECH]
+			s.paint(s.cur.Y, s.cur.X, s.cur.X+count)
+
+			// If this is the last cell, we don't need to move the cursor.
+			if count == len(line) {
+				return true // cursor in the middle
+			}
+			s.move(newbuf, s.cur.X+count, s.cur.Y)
+		} else if r := cell0 & runeMask; hasREP && count > csiLen(count) &&
+			cell0&clusterFlag == 0 && r >= ansi.US && r < ansi.DEL {
+			// We only support ASCII characters. Most terminals will handle
+			// non-ASCII characters correctly, but some might not, ahem xterm.
+			//
+			// NOTE: [ansi.REP] only repeats the last rune and won't work
+			// if the last cell contains multiple runes.
+
+			wrapPossible := s.cur.X+count >= s.width
+			repCount := count
+			if wrapPossible {
+				repCount--
+			}
+
+			s.putCell(cell0)
+			repCount-- // cell0 is a single width cell ASCII character
+
+			s.writeCSI(repCount, 'b') // [ansi.REP]
+			s.paint(s.cur.Y, s.cur.X, s.cur.X+repCount)
+			s.cur.X += repCount
+			if wrapPossible {
+				s.putCell(cell0)
+			}
+		} else {
+			for range count {
+				s.putCell(cell0)
+			}
+		}
+
+		line = line[count:]
 	}
 
 	return false
@@ -795,18 +761,16 @@ func (s *TerminalRenderer) emitRange(newbuf *RenderBuffer, line Line, n int) (eo
 // putRange puts a range of cells from the old line to the new line.
 // Returns whether the cursor is at the end of interval or somewhere in the
 // middle.
-func (s *TerminalRenderer) putRange(newbuf *RenderBuffer, oldLine, newLine Line, y, start, end int) (eoi bool) {
-	inline := min(len(ansi.CursorPosition(start+1, y+1)),
-		min(len(ansi.HorizontalPositionAbsolute(start+1)),
-			len(ansi.CursorForward(start+1))))
-	if (end - start + 1) > inline { //nolint:nestif
+func (s *TerminalRenderer) putRange(newbuf *RenderBuffer, oldLine, newLine []code, y, start, end int) (eoi bool) {
+	inline := min(cupLen(start+1, y+1), csiLen(start+1)) // [ansi.HPA] and [ansi.CUF] are as long
+	if (end - start + 1) > inline {                      //nolint:nestif
 		var j, same int
 		for j, same = start, 0; j <= end; j++ {
-			oldCell, newCell := oldLine.At(j), newLine.At(j)
+			oldCell, newCell := oldLine[j], newLine[j]
 			if same == 0 && oldCell.isWidePlaceholder() && newCell.isWidePlaceholder() {
 				continue
 			}
-			if cellEqual(oldCell, newCell) {
+			if oldCell == newCell {
 				same++
 			} else {
 				// Moving the cursor past a run of unchanged cells is cheaper
@@ -836,49 +800,41 @@ func (s *TerminalRenderer) putRange(newbuf *RenderBuffer, oldLine, newLine Line,
 
 // clearToEnd clears the screen from the current cursor position to the end of
 // line.
-func (s *TerminalRenderer) clearToEnd(newbuf *RenderBuffer, blank *Cell, force bool) {
-	if s.cur.Y >= 0 {
-		curline := s.curbuf.Line(s.cur.Y)
-		// We use the newbuf width because the current buffer might be smaller
-		// than the new buffer during a resize operation and we want to detect
-		// that.
-		for j := s.cur.X; j < newbuf.Width(); j++ {
-			if j >= 0 {
-				c := curline.At(j)
-				if !cellEqual(c, blank) {
-					adoptCell(curline, j, blank)
-					force = true
-				}
-			}
+func (s *TerminalRenderer) clearToEnd(oldLine []code, blank code) {
+	dirty := false
+	for _, c := range oldLine[min(s.cur.X, len(oldLine)):] {
+		if c != blank {
+			dirty = true
+			break
 		}
 	}
+	if !dirty {
+		return
+	}
 
-	if force {
-		s.updatePen(blank)
-		count := newbuf.Width() - s.cur.X
-		if s.el0Cost() <= count {
-			_, _ = s.buf.WriteString(ansi.EraseLineRight)
-			s.paint(s.cur.Y, s.cur.X, math.MaxInt)
-		} else {
-			for i := 0; i < count; i++ {
-				s.putCell(newbuf, blank)
-			}
+	s.updatePen(blank.pen())
+	count := s.width - s.cur.X
+	if s.el0Cost() <= count {
+		_, _ = s.buf.WriteString(ansi.EraseLineRight)
+		s.paint(s.cur.Y, s.cur.X, math.MaxInt)
+	} else {
+		for range count {
+			s.putCell(blank)
 		}
 	}
 }
 
 // clearBlank returns a blank cell based on the current cursor background color.
-func (s *TerminalRenderer) clearBlank() *Cell {
-	return &s.cur.Cell
+func (s *TerminalRenderer) clearBlank() code {
+	return emptyCode.withPen(s.cur.pen)
 }
 
-// insertCells inserts the count cells pointed by the given line at the current
-// cursor position.
-func (s *TerminalRenderer) insertCells(newbuf *RenderBuffer, line Line, count int) {
+// insertCells inserts the given cells at the current cursor position.
+func (s *TerminalRenderer) insertCells(line []code) {
 	supportsICH := s.caps.Contains(capICH)
 	if supportsICH {
 		// Use [ansi.ICH] as an optimization.
-		_, _ = s.buf.WriteString(ansi.InsertCharacter(count))
+		s.writeCSI(len(line), '@')
 	} else {
 		// Otherwise, use [ansi.IRM] mode.
 		_, _ = s.buf.WriteString(ansi.SetModeInsertReplace)
@@ -886,9 +842,8 @@ func (s *TerminalRenderer) insertCells(newbuf *RenderBuffer, line Line, count in
 	// Everything right of the cursor moves.
 	s.paint(s.cur.Y, s.cur.X, math.MaxInt)
 
-	for i := 0; count > 0; i++ {
-		s.putAttrCell(newbuf, line.At(i))
-		count--
+	for _, c := range line {
+		s.putAttrCell(c)
 	}
 
 	if !supportsICH {
@@ -907,58 +862,17 @@ func (s *TerminalRenderer) el0Cost() int {
 	return len(ansi.EraseLineRight)
 }
 
-// lineHasDrift reports whether the line contains a cell that a cell-level
-// diff cannot safely reposition across: a wide cell (width > 1), or a cell
-// whose width the terminal may measure differently than the model. Wide cells
-// occupy several columns, so a diff that lands on a continuation column splits
-// the character; and a width disagreement means the model cannot know which
-// column each glyph landed on.
-func lineHasDrift(m ansi.Method, line Line) bool {
-	for i := 0; i < len(line); i++ {
-		c := line.At(i)
-		if c == nil || c.Width == 0 || len(c.Content) == 0 {
-			continue
-		}
-		if c.Width > 1 {
-			return true
-		}
-		// One printable ASCII byte is one column under every width model, so
-		// it can never be a cell the models disagree about. Worth saying out
-		// loud because working the width out means segmenting the content,
-		// and this runs for every cell of every line the renderer diffs.
-		if len(c.Content) == 1 && c.Content[0] >= 0x20 && c.Content[0] < 0x7f {
-			continue
-		}
-		if m.StringWidth(c.Content) != ansi.StringWidth(c.Content) {
-			return true
-		}
-	}
-	return false
-}
-
-// lineUnchanged reports whether two lines hold the same cells.
-func lineUnchanged(a, b Line) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !cellEqual(a.At(i), b.At(i)) {
-			return false
-		}
-	}
-	return true
-}
-
 // paintLine brings row y of the screen in line with newbuf. A drift-prone row,
 // or any row when force is set, is repainted; every other row is diffed.
 func (s *TerminalRenderer) paintLine(newbuf *RenderBuffer, y int, force bool) {
-	drift := lineHasDrift(s.method, s.curbuf.Line(y)) || lineHasDrift(s.method, newbuf.Line(y))
-	s.markDrift(y, newbuf.Height(), drift)
+	was, next := s.screen[y], s.frame[y]
+	drift := was.drifts(s.method) || next.drifts(s.method)
+	s.markDrift(y, len(s.screen), drift)
 	// A drift-prone row is repainted rather than diffed, but one that matches
 	// the model and that this render did not disturb (see
 	// [TerminalRenderer.damage]) is already on screen as is. Without this,
 	// every touched row holding a wide cell is rewritten on every frame.
-	if drift && !force && (y >= len(s.damaged) || !s.damaged[y]) && lineUnchanged(s.curbuf.Line(y), newbuf.Line(y)) {
+	if !force && (!drift || !s.damaged[y]) && (was == next || slices.Equal(was.cells, next.cells)) {
 		return
 	}
 	switch {
@@ -970,7 +884,7 @@ func (s *TerminalRenderer) paintLine(newbuf *RenderBuffer, y int, force bool) {
 		s.repaintLine(newbuf, y)
 		s.noWrapLine = false
 		_, _ = s.buf.WriteString(ansi.SetModeAutoWrap)
-		s.reanchorWideLine(newbuf)
+		s.reanchorWideLine()
 	case drift || force:
 		s.repaintLine(newbuf, y)
 	default:
@@ -981,12 +895,10 @@ func (s *TerminalRenderer) paintLine(newbuf *RenderBuffer, y int, force bool) {
 // repaintLine erases row y from column 0 and writes newbuf's cells, so the
 // result does not depend on what the model believes is on screen.
 func (s *TerminalRenderer) repaintLine(newbuf *RenderBuffer, y int) {
-	oldLine := s.curbuf.Line(y)
-	newLine := newbuf.Line(y)
+	newLine := s.frame[y].cells
 
 	s.move(newbuf, 0, y)
 	blank := s.clearBlank()
-	s.updatePen(blank)
 	_, _ = s.buf.WriteString(ansi.EraseLineRight)
 	s.paint(s.cur.Y, 0, math.MaxInt)
 	s.cur.X = 0
@@ -994,10 +906,9 @@ func (s *TerminalRenderer) repaintLine(newbuf *RenderBuffer, y int) {
 	// A cell whose width runs past the right margin cannot be shown, so stop
 	// there. The buffer can hold one after a resize narrowed the line around
 	// it, and painting it would put a clipped half-glyph on the screen.
-	width := newbuf.Width()
-	clipped := width
-	for x := 0; x < width; x++ {
-		if c := newLine.At(x); c != nil && !c.isWidePlaceholder() && x+c.Width > width {
+	clipped := s.width
+	for x, c := range newLine {
+		if x+s.book.width(c) > s.width {
 			clipped = x
 			break
 		}
@@ -1007,25 +918,24 @@ func (s *TerminalRenderer) repaintLine(newbuf *RenderBuffer, y int) {
 	// need no write, and writing them would risk wrapping past the right
 	// margin if the terminal painted a wide cell wider than the model
 	// measured.
-	last := -1
-	for x := 0; x < clipped; x++ {
-		if c := newLine.At(x); c != nil && !c.isWidePlaceholder() && !cellEqual(c, blank) {
-			last = x
-		}
+	last := clipped - 1
+	for last >= 0 && (newLine[last].isWidePlaceholder() || newLine[last] == blank) {
+		last--
 	}
-	for x := 0; x <= last; x++ {
-		s.putCell(newbuf, newLine.At(x))
+	for _, c := range newLine[:last+1] {
+		s.putCell(c)
 	}
 
 	// Adopt the new line as the model of what is on screen. The clipped tail
 	// was never painted, so the model records it as blank: claiming otherwise
 	// would let a later frame skip the cell, and a resize that widens the line
 	// would leave the half-glyph on screen forever.
-	if len(oldLine) == len(newLine) {
-		adoptCells(oldLine, newLine)
-		for x := clipped; x < width && x < len(oldLine); x++ {
-			oldLine[x] = Cell{}
-		}
+	s.screen[y] = s.frame[y]
+	if clipped < s.width {
+		r := s.newRow()
+		clear(r.cells[copy(r.cells, newLine[:clipped]):])
+		s.book.describe(r)
+		s.screen[y] = r
 	}
 }
 
@@ -1047,121 +957,77 @@ func (s *TerminalRenderer) markDrift(y, height int, drift bool) {
 // using [ansi.ICH] and [ansi.DCH] to shift cells. It must not see a drift-prone
 // row; [TerminalRenderer.paintLine] routes those to a repaint.
 func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
-	var firstCell, oLastCell, nLastCell int // first, old last, new last index
-	oldLine := s.curbuf.Line(y)
-	newLine := newbuf.Line(y)
+	oldLine, newLine := s.screen[y].cells, s.frame[y].cells
+	s.screen[y] = s.frame[y]
 
-	// Find the first changed cell in the line
-	blank := newLine.At(0)
+	// Find the first differing cell
+	firstCell := 0
+	for firstCell < s.width && oldLine[firstCell] == newLine[firstCell] {
+		firstCell++
+	}
 
 	// It might be cheaper to clear leading spaces with [ansi.EL] 1 i.e.
 	// [ansi.EraseLineLeft].
-	if canClearWith(blank) { //nolint:nestif
-		var oFirstCell, nFirstCell int
-		for oFirstCell = 0; oFirstCell < s.curbuf.Width(); oFirstCell++ {
-			if !cellEqual(oldLine.At(oFirstCell), blank) {
-				break
-			}
-		}
-		for nFirstCell = 0; nFirstCell < newbuf.Width(); nFirstCell++ {
-			if !cellEqual(newLine.At(nFirstCell), blank) {
-				break
-			}
+	blank := newLine[0]
+	nFirstCell := 0
+	for nFirstCell < s.width && newLine[nFirstCell] == blank {
+		nFirstCell++
+	}
+	if nFirstCell-firstCell > len(ansi.EraseLineLeft) && s.book.canClear(blank) {
+		if nFirstCell == s.width {
+			s.move(newbuf, 0, y)
+			s.updatePen(blank.pen())
+			_, _ = s.buf.WriteString(ansi.EraseLineRight)
+			s.paint(s.cur.Y, 0, math.MaxInt)
+		} else {
+			s.move(newbuf, nFirstCell-1, y)
+			s.updatePen(blank.pen())
+			_, _ = s.buf.WriteString(ansi.EraseLineLeft)
+			s.paint(s.cur.Y, 0, s.cur.X+1)
 		}
 
-		if nFirstCell == oFirstCell {
-			firstCell = nFirstCell
-
-			// Find the first differing cell
-			for firstCell < newbuf.Width() &&
-				cellEqual(oldLine.At(firstCell), newLine.At(firstCell)) {
-				firstCell++
-			}
-		} else if oFirstCell > nFirstCell {
-			firstCell = nFirstCell
-		} else if oFirstCell < nFirstCell {
-			firstCell = oFirstCell
-			el1Cost := len(ansi.EraseLineLeft)
-			if el1Cost < nFirstCell-oFirstCell {
-				if nFirstCell >= newbuf.Width() {
-					s.move(newbuf, 0, y)
-					s.updatePen(blank)
-					_, _ = s.buf.WriteString(ansi.EraseLineRight)
-					s.paint(s.cur.Y, 0, math.MaxInt)
-				} else {
-					s.move(newbuf, nFirstCell-1, y)
-					s.updatePen(blank)
-					_, _ = s.buf.WriteString(ansi.EraseLineLeft)
-					s.paint(s.cur.Y, 0, s.cur.X+1)
-				}
-
-				for firstCell < nFirstCell {
-					adoptCell(oldLine, firstCell, blank)
-					firstCell++
-				}
-			}
-		}
-	} else {
-		// Find the first differing cell
-		for firstCell < newbuf.Width() && cellEqual(newLine.At(firstCell), oldLine.At(firstCell)) {
-			firstCell++
-		}
+		// Rows are shared, so the erased cells go to a copy.
+		s.erased = append(s.erased[:0], oldLine...)
+		oldLine = s.erased
+		copy(oldLine[:nFirstCell], newLine)
+		firstCell = nFirstCell
 	}
 
 	// If we didn't find one, we're done
-	if firstCell >= newbuf.Width() {
+	if firstCell == s.width {
 		return
 	}
 
-	blank = newLine.At(newbuf.Width() - 1)
-	if blank != nil && !canClearWith(blank) {
+	blank = newLine[s.width-1]
+	if !s.book.canClear(blank) {
 		// Find the last differing cell
-		nLastCell = newbuf.Width() - 1
-		for nLastCell > firstCell && cellEqual(newLine.At(nLastCell), oldLine.At(nLastCell)) {
+		nLastCell := s.width - 1
+		for nLastCell > firstCell && newLine[nLastCell] == oldLine[nLastCell] {
 			nLastCell--
 		}
 
-		if nLastCell >= firstCell {
-			s.move(newbuf, firstCell, y)
-			s.putRange(newbuf, oldLine, newLine, y, firstCell, nLastCell)
-			if firstCell < len(oldLine) && firstCell < len(newLine) {
-				adoptCells(oldLine[firstCell:], newLine[firstCell:])
-			} else {
-				adoptCells(oldLine, newLine)
-			}
-		}
-
+		s.move(newbuf, firstCell, y)
+		s.putRange(newbuf, oldLine, newLine, y, firstCell, nLastCell)
 		return
 	}
 
-	// Find last non-blank cell in the old line.
-	// We always use the newbuf width to detect new cell changes.
-	oLastCell = newbuf.Width() - 1
-	for oLastCell > firstCell && cellEqual(oldLine.At(oLastCell), blank) {
-		oLastCell--
-	}
-
-	// Find last non-blank cell in the new line.
-	// We always use the newbuf width to detect new cell changes.
-	nLastCell = newbuf.Width() - 1
-	for nLastCell > firstCell && cellEqual(newLine.At(nLastCell), blank) {
-		nLastCell--
-	}
+	// Find last non-blank cell in the old and in the new line.
+	oLastCell := lastOther(oldLine, blank, firstCell)
+	nLastCell := lastOther(newLine, blank, firstCell)
 
 	if nLastCell == firstCell && s.el0Cost() < oLastCell-nLastCell { //nolint:nestif
 		s.move(newbuf, firstCell, y)
-		if !cellEqual(newLine.At(firstCell), blank) {
-			s.putCell(newbuf, newLine.At(firstCell))
+		if newLine[firstCell] != blank {
+			s.putCell(newLine[firstCell])
 		}
-		s.clearToEnd(newbuf, blank, false)
-	} else if nLastCell != oLastCell &&
-		!cellEqual(newLine.At(nLastCell), oldLine.At(oLastCell)) {
+		s.clearToEnd(oldLine, blank)
+	} else if nLastCell != oLastCell && newLine[nLastCell] != oldLine[oLastCell] {
 		s.move(newbuf, firstCell, y)
 		if oLastCell-nLastCell > s.el0Cost() {
 			if s.putRange(newbuf, oldLine, newLine, y, firstCell, nLastCell) {
 				s.move(newbuf, nLastCell+1, y)
 			}
-			s.clearToEnd(newbuf, blank, false)
+			s.clearToEnd(oldLine, blank)
 		} else {
 			n := max(nLastCell, oLastCell)
 			s.putRange(newbuf, oldLine, newLine, y, firstCell, n)
@@ -1171,16 +1037,11 @@ func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
 		oLastNonBlank := oLastCell
 
 		// Find the last cells that really differ.
-		// Can be -1 if no cells differ.
-		for cellEqual(newLine.At(nLastCell), oldLine.At(oLastCell)) {
-			if !cellEqual(newLine.At(nLastCell-1), oldLine.At(oLastCell-1)) {
-				break
-			}
+		for nLastCell > 0 && oLastCell > 0 &&
+			newLine[nLastCell] == oldLine[oLastCell] &&
+			newLine[nLastCell-1] == oldLine[oLastCell-1] {
 			nLastCell--
 			oLastCell--
-			if nLastCell == -1 || oLastCell == -1 {
-				break
-			}
 		}
 
 		n := min(oLastCell, nLastCell)
@@ -1193,19 +1054,16 @@ func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
 			m := max(nLastNonBlank, oLastNonBlank)
 			if n != 0 {
 				for n > 0 {
-					wide := newLine.At(n + 1)
-					if !wide.isWidePlaceholder() {
+					if !newLine[n+1].isWidePlaceholder() {
 						break
 					}
 					n--
 					oLastCell--
 				}
-			} else if n >= firstCell && newLine.At(n) != nil && newLine.At(n).Width > 1 {
-				next := newLine.At(n + 1)
-				for next.isWidePlaceholder() {
+			} else if n >= firstCell && s.book.width(newLine[n]) > 1 {
+				for n+1 < s.width && newLine[n+1].isWidePlaceholder() {
 					n++
 					oLastCell++
-					next = newLine.At(n + 1)
 				}
 			}
 
@@ -1218,7 +1076,7 @@ func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
 			if s.caps.Contains(capICH) && (nLastCell < nLastNonBlank || ichCost > (m-n)) {
 				s.putRange(newbuf, oldLine, newLine, y, n+1, m)
 			} else {
-				s.insertCells(newbuf, newLine[n+1:], nLastCell-oLastCell)
+				s.insertCells(newLine[n+1 : n+1+nLastCell-oLastCell])
 			}
 		} else if oLastCell > nLastCell {
 			s.move(newbuf, n+1, y)
@@ -1227,19 +1085,12 @@ func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
 				if s.putRange(newbuf, oldLine, newLine, y, n+1, nLastNonBlank) {
 					s.move(newbuf, nLastNonBlank+1, y)
 				}
-				s.clearToEnd(newbuf, blank, false)
+				s.clearToEnd(oldLine, blank)
 			} else {
-				s.updatePen(blank)
+				s.updatePen(blank.pen())
 				s.deleteCells(oLastCell - nLastCell)
 			}
 		}
-	}
-
-	// Update the old line with the new line
-	if firstCell < len(oldLine) && firstCell < len(newLine) {
-		adoptCells(oldLine[firstCell:], newLine[firstCell:])
-	} else {
-		adoptCells(oldLine, newLine)
 	}
 }
 
@@ -1254,11 +1105,11 @@ func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
 // line the model believes fits can leave the real cursor a row further down.
 // Recovering the column alone would then leave every following line painted one
 // row off, which is the drift this re-anchor exists to contain.
-func (s *TerminalRenderer) reanchorWideLine(newbuf *RenderBuffer) {
+func (s *TerminalRenderer) reanchorWideLine() {
 	// In relative cursor mode there is no absolute row to move to, so the
 	// column is all that can be recovered.
 	if s.flags.Contains(tRelativeCursor) {
-		if s.atPhantom || s.cur.X < 0 || s.cur.X >= newbuf.Width() {
+		if s.atPhantom || s.cur.X < 0 || s.cur.X >= s.width {
 			return
 		}
 		_, _ = s.buf.WriteString(ansi.CursorHorizontalAbsolute(s.cur.X + 1))
@@ -1272,7 +1123,7 @@ func (s *TerminalRenderer) reanchorWideLine(newbuf *RenderBuffer) {
 	// A pending wrap is as untrustworthy as the column: the terminal may have
 	// already taken it. An absolute move cancels it and lands on a column the
 	// model can name, so clamp into the line and record that.
-	x := min(s.cur.X, newbuf.Width()-1)
+	x := min(s.cur.X, s.width-1)
 	_, _ = s.buf.WriteString(ansi.CursorPosition(x+1, s.cur.Y+1))
 	s.cur.X = x
 	s.atPhantom = false
@@ -1283,120 +1134,92 @@ func (s *TerminalRenderer) reanchorWideLine(newbuf *RenderBuffer) {
 func (s *TerminalRenderer) deleteCells(count int) {
 	// [ansi.DCH] will shift in cells from the right margin so we need to
 	// ensure that they are the right style.
-	_, _ = s.buf.WriteString(ansi.DeleteCharacter(count))
+	s.writeCSI(count, 'P')
 	// Everything right of the cursor moves.
 	s.paint(s.cur.Y, s.cur.X, math.MaxInt)
 }
 
-// clearToBottom clears the screen from the current cursor position to the end
-// of the screen.
-func (s *TerminalRenderer) clearToBottom(blank *Cell) {
-	row, col := s.cur.Y, s.cur.X
-	if row < 0 {
-		row = 0
+// lastOther returns the last cell of line after first that is not blank, or
+// first.
+func lastOther(line []code, blank code, first int) int {
+	last := len(line) - 1
+	for last > first && line[last] == blank {
+		last--
 	}
+	return last
+}
 
-	s.updatePen(blank)
+// clearToBottom clears the screen from the line of the cursor, which is at its
+// start, to the end of the screen.
+func (s *TerminalRenderer) clearToBottom(pen uint32) {
+	row := max(s.cur.Y, 0)
+
+	s.updatePen(pen)
 	_, _ = s.buf.WriteString(ansi.EraseScreenBelow)
-	s.paint(row, max(col, 0), math.MaxInt)
-	s.paintRows(row+1, math.MaxInt)
-	// Clear the rest of the current line
-	s.curbuf.ClearArea(Rect(col, row, s.curbuf.Width()-col, 1))
-	// Clear everything below the current line
-	s.curbuf.ClearArea(Rect(0, row+1, s.curbuf.Width(), s.curbuf.Height()-row-1))
+	s.paintRows(row, math.MaxInt)
+	for y := row; y < len(s.screen); y++ {
+		s.screen[y] = s.blankRow(emptyCode)
+	}
 }
 
 // clearBottom tests if clearing the end of the screen would satisfy part of
 // the screen update. Scan backwards through lines in the screen checking if
 // each is blank and one or more are changed.
 // It returns the top line.
-func (s *TerminalRenderer) clearBottom(newbuf *RenderBuffer, total int) (top int) {
-	if total <= 0 {
-		return 0
+func (s *TerminalRenderer) clearBottom(newbuf *RenderBuffer) (top int) {
+	top = len(s.screen)
+	blank := s.clearBlank()
+	if s.width == 0 || !s.book.canClear(blank) {
+		return top
 	}
 
-	top = total
-	last := min(s.curbuf.Width(), newbuf.Width())
-	blank := s.clearBlank()
-	canClearWithBlank := canClearWith(blank)
-
-	if canClearWithBlank { //nolint:nestif
-		var row int
-		for row = total - 1; row >= 0; row-- {
-			oldLine := s.curbuf.Line(row)
-			newLine := newbuf.Line(row)
-
-			var col int
-			ok := true
-			for col = 0; ok && col < last; col++ {
-				ok = cellEqual(newLine.At(col), blank)
-			}
-			if !ok {
-				break
-			}
-
-			for col = 0; ok && col < last; col++ {
-				ok = cellEqual(oldLine.At(col), blank)
-			}
-			if !ok {
-				top = row
-			}
+	for y := top - 1; y >= 0 && s.frame[y].isBlank(blank); y-- {
+		if !s.screen[y].isBlank(blank) {
+			top = y
 		}
+	}
 
-		if top < total {
-			// top is the first row of the trailing blank region, so the
-			// erase starts there. Starting a row earlier would wipe a row
-			// this frame did not touch, and the loop that repaints only
-			// touched rows would never put it back.
-			s.move(newbuf, 0, top)
-			s.clearToBottom(blank)
-			if s.oldhash != nil && s.newhash != nil &&
-				row < len(s.oldhash) && row < len(s.newhash) {
-				for row := top; row < newbuf.Height(); row++ {
-					s.oldhash[row] = s.newhash[row]
-				}
-			}
-		}
+	if top < len(s.screen) {
+		// top is the first row of the trailing blank region, so the
+		// erase starts there. Starting a row earlier would wipe a row
+		// this frame did not touch, and the loop that repaints only
+		// touched rows would never put it back.
+		s.move(newbuf, 0, top)
+		s.clearToBottom(blank.pen())
 	}
 
 	return top
 }
 
 // clearScreen clears the screen and put cursor at home.
-func (s *TerminalRenderer) clearScreen(blank *Cell) {
-	s.updatePen(blank)
+func (s *TerminalRenderer) clearScreen() {
 	_, _ = s.buf.WriteString(ansi.CursorHomePosition)
 	_, _ = s.buf.WriteString(ansi.EraseEntireScreen)
 	s.paintRows(0, math.MaxInt)
 	s.cur.X, s.cur.Y = 0, 0
-	s.curbuf.Fill(blank)
+	for y := range s.screen {
+		s.screen[y] = s.blankRow(s.clearBlank())
+	}
 }
 
 // clearBelow clears everything below and including the row.
-func (s *TerminalRenderer) clearBelow(newbuf *RenderBuffer, blank *Cell, row int) {
+func (s *TerminalRenderer) clearBelow(newbuf *RenderBuffer, pen uint32, row int) {
 	s.move(newbuf, 0, row)
-	s.clearToBottom(blank)
+	s.clearToBottom(pen)
 }
 
 // clearUpdate forces a screen redraw.
 func (s *TerminalRenderer) clearUpdate(newbuf *RenderBuffer) {
-	blank := s.clearBlank()
-	var nonEmpty int
 	if s.flags.Contains(tFullscreen) {
-		// XXX: We're using the maximum height of the two buffers to ensure we
-		// write newly added lines to the screen in
-		// [terminalWriter.transformLine].
-		nonEmpty = max(s.curbuf.Height(), newbuf.Height())
-		s.clearScreen(blank)
+		s.clearScreen()
 	} else {
-		nonEmpty = newbuf.Height()
 		// FIXME: Investigate the double [ansi.ClearScreenBelow] call.
 		// Commenting the line below out seems to work but it might cause other
 		// bugs.
-		s.clearBelow(newbuf, blank, 0)
+		s.clearBelow(newbuf, s.cur.pen, 0)
 	}
-	nonEmpty = s.clearBottom(newbuf, nonEmpty)
-	for i := 0; i < nonEmpty && i < newbuf.Height(); i++ {
+	nonEmpty := s.clearBottom(newbuf)
+	for i := range nonEmpty {
 		s.paintLine(newbuf, i, false)
 	}
 }
@@ -1449,7 +1272,7 @@ type sizeChange struct {
 // leaves the rest alone.
 func (s *TerminalRenderer) reconcileSize(newbuf *RenderBuffer) sizeChange {
 	newWidth, newHeight := newbuf.Width(), newbuf.Height()
-	curWidth, curHeight := s.curbuf.Width(), s.curbuf.Height()
+	curWidth, curHeight := s.width, len(s.screen)
 	fullscreen := s.flags.Contains(tFullscreen)
 
 	change := sizeChange{
@@ -1466,9 +1289,8 @@ func (s *TerminalRenderer) reconcileSize(newbuf *RenderBuffer) sizeChange {
 	}
 
 	if change.frameResized {
-		// No row keeps its meaning, so the hashes that describe them are worth
-		// nothing. Inline uses the narrower partial clear in Render instead.
-		s.oldhash, s.newhash = nil, nil
+		// No row keeps its meaning. Inline uses the narrower partial clear in
+		// Render instead.
 		if fullscreen {
 			s.clear = true
 		}
@@ -1599,13 +1421,13 @@ func (s *TerminalRenderer) Render(newbuf *RenderBuffer) {
 	// it without a length check each.
 	newbuf.growTouched()
 
-	if s.curbuf == nil || s.curbuf.Bounds().Empty() {
-		// Initialize the current buffer
-		s.curbuf = NewRenderBuffer(newbuf.Width(), newbuf.Height())
-	}
-
 	newWidth, newHeight := newbuf.Width(), newbuf.Height()
-	curHeight := s.curbuf.Height()
+	if s.width == 0 || len(s.screen) == 0 {
+		// Initialize the model of the screen
+		s.resizeScreen(newWidth, newHeight)
+	}
+	s.trimCodebook()
+	curHeight := len(s.screen)
 
 	s.beginDamage(newHeight)
 
@@ -1621,8 +1443,6 @@ func (s *TerminalRenderer) Render(newbuf *RenderBuffer) {
 	// 	s.buf.WriteString(ansi.SetTabEvery8Columns)
 	// 	s.initTabs = true
 	// }
-
-	var nonEmpty int
 
 	// An inline frame that gives up rows has to erase what it no longer covers,
 	// or the tail of the taller frame stays on screen below the shorter one.
@@ -1642,17 +1462,18 @@ func (s *TerminalRenderer) Render(newbuf *RenderBuffer) {
 		// alone: nothing it still owns needs putting back, and a frame that
 		// collapsed to nothing starts at its own first row rather than the one
 		// above, which belongs to whatever shared the screen first.
-		s.clearBelow(newbuf, nil, newHeight)
+		s.clearBelow(newbuf, 0, newHeight)
 	}
 
 	// Resize the model before diffing so the loop below walks every row
 	// of the new screen, including rows added by a grow.
 	if size.frameResized {
-		s.curbuf.Resize(newWidth, newHeight)
+		s.resizeScreen(newWidth, newHeight)
 	}
 
-	reuse := s.hashed == newbuf
-	s.hashed = nil
+	// A frame drawn over an erased screen is read whole: the application may
+	// count on an erase to show what it did not say it touched.
+	s.readFrame(newbuf, size.frameResized || size.repaintAll || s.clear)
 
 	if s.clear { //nolint:nestif
 		s.clearUpdate(newbuf)
@@ -1666,21 +1487,14 @@ func (s *TerminalRenderer) Render(newbuf *RenderBuffer) {
 			// Optimize scrolling for the alternate screen buffer.
 			// TODO: Should we optimize for inline mode as well? If so, we need
 			// to know the actual cursor position to use [ansi.DECSTBM].
-			s.scrollOptimize(newbuf, reuse)
-			s.hashed = newbuf
+			s.scrollOptimize(newbuf)
 		}
 
-		var changedLines int
-		var i int
-
-		nonEmpty = newHeight
-
-		nonEmpty = s.clearBottom(newbuf, nonEmpty)
-		for i = 0; i < nonEmpty; i++ {
+		nonEmpty := s.clearBottom(newbuf)
+		for i := range nonEmpty {
 			// A repaintAll row has to be put back whatever the model says.
 			if size.repaintAll || s.damaged[i] || newbuf.Touched[i].touched() {
 				s.paintLine(newbuf, i, size.repaintAll)
-				changedLines++
 			}
 		}
 	}
@@ -1693,7 +1507,22 @@ func (s *TerminalRenderer) Render(newbuf *RenderBuffer) {
 	newbuf.growTouched()
 	resetTouched(newbuf.Touched)
 
-	s.updatePen(nil)
+	s.updatePen(0)
+}
+
+// readFrame reads the rows of newbuf: all of them, or those touched since the
+// last render if that rendered newbuf too.
+func (s *TerminalRenderer) readFrame(newbuf *RenderBuffer, all bool) {
+	if s.frameOf != newbuf || len(s.frame) != len(s.screen) {
+		all = true
+		s.frameOf = newbuf
+		s.frame = slices.Grow(s.frame[:0], len(s.screen))[:len(s.screen)]
+	}
+	for y := range s.frame {
+		if all || newbuf.Touched[y].touched() {
+			s.frame[y] = s.readLine(newbuf, y)
+		}
+	}
 }
 
 // Erase marks the screen to be fully erased on the next render.
@@ -1781,9 +1610,81 @@ func notLocal(cols, fx, fy, tx, ty int) bool {
 		(abs(ty-fy)+abs(tx-fx) > longDist)
 }
 
-// relativeCursorMove returns the relative cursor movement sequence using one or two
-// of the following sequences [ansi.CUU], [ansi.CUD], [ansi.CUF], [ansi.CUB],
-// [ansi.VPA], [ansi.HPA].
+// csiLen returns the length of a control sequence with the count n, which is
+// left out when it is one.
+func csiLen(n int) int {
+	if n <= 1 {
+		return len("\x1b[A")
+	}
+	return len("\x1b[A") + digits(n)
+}
+
+// cupLen returns the length of [ansi.CursorPosition].
+func cupLen(col, row int) int {
+	if col <= 1 && row <= 1 {
+		return len(ansi.CursorHomePosition)
+	}
+	n := len("\x1b[;H")
+	if col > 0 {
+		n += digits(col)
+	}
+	if row > 0 {
+		n += digits(row)
+	}
+	return n
+}
+
+// digits returns how many digits the positive n is written with.
+func digits(n int) int {
+	d := 1
+	for ; n >= 10; n /= 10 {
+		d++
+	}
+	return d
+}
+
+// appendCSI appends the control sequence with the count n, as the functions of
+// the ansi package write it.
+func appendCSI(b []byte, n int, final byte) []byte {
+	b = append(b, "\x1b["...)
+	if n > 1 {
+		b = strconv.AppendInt(b, int64(n), 10)
+	}
+	return append(b, final)
+}
+
+// writeCSI queues what [appendCSI] makes.
+func (s *TerminalRenderer) writeCSI(n int, final byte) {
+	_, _ = s.buf.Write(appendCSI(s.buf.AvailableBuffer(), n, final))
+}
+
+// appendCUP appends [ansi.CursorPosition] of the zero-based column and row.
+func appendCUP(b []byte, x, y int) []byte {
+	if x <= 0 && y <= 0 {
+		return append(b, ansi.CursorHomePosition...)
+	}
+	b = append(b, "\x1b["...)
+	if y >= 0 {
+		b = strconv.AppendInt(b, int64(y+1), 10)
+	}
+	b = append(b, ';')
+	if x >= 0 {
+		b = strconv.AppendInt(b, int64(x+1), 10)
+	}
+	return append(b, 'H')
+}
+
+// appendRepeat appends c n times.
+func appendRepeat(b []byte, c byte, n int) []byte {
+	for range n {
+		b = append(b, c)
+	}
+	return b
+}
+
+// appendRelativeMove appends to seq the relative cursor movement sequence using
+// one or two of the following sequences [ansi.CUU], [ansi.CUD], [ansi.CUF],
+// [ansi.CUB], [ansi.VPA], [ansi.HPA].
 // When overwrite is true, this will try to optimize the sequence by using the
 // screen cells values to move the cursor instead of using escape sequences.
 //
@@ -1792,156 +1693,141 @@ func notLocal(cols, fx, fy, tx, ty int) bool {
 //
 // It also returns the column of row ty the sequence starts writing cells at to
 // overwrite them, or -1 if it writes none.
-func relativeCursorMove(s *TerminalRenderer, newbuf *RenderBuffer, fx, fy, tx, ty int, overwrite, useTabs, useBackspace bool) (string, int) {
-	var seq strings.Builder
-	from := -1
-	if newbuf == nil {
-		overwrite = false // We can't overwrite the current buffer.
-	}
-
+func (s *TerminalRenderer) appendRelativeMove(seq []byte, newbuf *RenderBuffer, fx, fy, tx, ty int, overwrite, useTabs, useBackspace bool) ([]byte, int) {
 	if ty != fy { //nolint:nestif
-		var yseq string
+		cost := math.MaxInt
 		if s.caps.Contains(capVPA) && !s.flags.Contains(tRelativeCursor) {
-			yseq = ansi.VerticalPositionAbsolute(ty + 1)
+			cost = len("\x1b[d") + digits(ty+1)
 		}
 
-		if ty > fy {
-			n := ty - fy
-			if cud := ansi.CursorDown(n); yseq == "" || len(cud) < len(yseq) {
-				yseq = cud
+		n := abs(ty - fy)
+		vertical := csiLen(n) < cost // [ansi.CUD] or [ansi.CUU]
+		cost = min(cost, csiLen(n))
+		switch {
+		case ty > fy && (!s.flags.Contains(tFullscreen) || n < cost): // n is the cost of using newline characters
+			seq = appendRepeat(seq, '\n', n)
+			if s.flags.Contains(tMapNewline) {
+				fx = 0
 			}
-			if !s.flags.Contains(tFullscreen) || n < len(yseq) { // n is the cost of using newline characters
-				yseq = strings.Repeat("\n", n)
-				if s.flags.Contains(tMapNewline) {
-					fx = 0
-				}
-			}
-		} else if ty < fy {
-			n := fy - ty
-			if cuu := ansi.CursorUp(n); yseq == "" || len(cuu) < len(yseq) {
-				yseq = cuu
-			}
-			if n == 1 && fy-1 > 0 {
-				// TODO: Ensure we're not unintentionally scrolling the screen up.
-				yseq = ansi.ReverseIndex
-			}
+		case ty < fy && n == 1 && fy-1 > 0:
+			// TODO: Ensure we're not unintentionally scrolling the screen up.
+			seq = append(seq, ansi.ReverseIndex...)
+		case !vertical:
+			seq = append(seq, "\x1b["...)
+			seq = strconv.AppendInt(seq, int64(ty+1), 10)
+			seq = append(seq, 'd')
+		case ty > fy:
+			seq = appendCSI(seq, n, 'B')
+		default:
+			seq = appendCSI(seq, n, 'A')
 		}
-
-		seq.WriteString(yseq)
+	}
+	if tx == fx {
+		return seq, -1
 	}
 
-	if tx != fx { //nolint:nestif
-		var xseq string
-		if !s.flags.Contains(tRelativeCursor) {
-			if s.caps.Contains(capHPA) {
-				xseq = ansi.HorizontalPositionAbsolute(tx + 1)
-			} else if s.caps.Contains(capCHA) {
-				xseq = ansi.CursorHorizontalAbsolute(tx + 1)
-			}
+	// The absolute column is [ansi.HPA] or [ansi.CHA], which are as long.
+	var column byte
+	cost := math.MaxInt
+	if !s.flags.Contains(tRelativeCursor) {
+		if s.caps.Contains(capHPA) {
+			column = '`'
+		} else if s.caps.Contains(capCHA) {
+			column = 'G'
 		}
-
-		if tx > fx {
-			n := tx - fx
-			if useTabs && s.tabs != nil {
-				var tabs int
-				var col int
-				for col = fx; s.tabs.Next(col) <= tx; col = s.tabs.Next(col) {
-					tabs++
-					if col == s.tabs.Next(col) || col >= s.tabs.Width()-1 {
-						break
-					}
-				}
-
-				if tabs > 0 {
-					cht := ansi.CursorHorizontalForwardTab(tabs)
-					tab := strings.Repeat("\t", tabs)
-					if false && s.caps.Contains(capCHT) && len(cht) < len(tab) {
-						// TODO: The linux console and some terminals such as
-						// Alacritty don't support [ansi.CHT]. Enable this when
-						// we have a way to detect this, or after 5 years when
-						// we're sure everyone has updated their terminals :P
-						seq.WriteString(cht)
-					} else {
-						seq.WriteString(tab)
-					}
-
-					n = tx - col
-					fx = col
-				}
-			}
-
-			if cuf := ansi.CursorForward(n); xseq == "" || len(cuf) < len(xseq) {
-				xseq = cuf
-			}
-
-			// If we have no attribute and style changes, overwrite is cheaper.
-			var ovw string
-			if overwrite && ty >= 0 {
-				for i := 0; i < n; i++ {
-					cell := newbuf.CellAt(fx+i, ty)
-					if cell != nil && cell.Width > 0 {
-						i += cell.Width - 1
-						if !cell.Style.Equal(&s.cur.Style) || !cell.Link.Equal(&s.cur.Link) {
-							overwrite = false
-							break
-						}
-					}
-				}
-			}
-
-			if overwrite && ty >= 0 {
-				for i := 0; i < n; i++ {
-					cell := newbuf.CellAt(fx+i, ty)
-					if cell != nil && cell.Width > 0 {
-						ovw += cell.String()
-						i += cell.Width - 1
-					}
-				}
-			}
-
-			if overwrite && len(ovw) < len(xseq) {
-				xseq = ovw
-				from = fx
-			}
-		} else if tx < fx {
-			n := fx - tx
-			if useTabs && s.tabs != nil && s.caps.Contains(capCBT) {
-				// VT100 does not support backward tabs [ansi.CBT].
-
-				col := fx
-
-				var cbt int // cursor backward tabs count
-				for s.tabs.Prev(col) >= tx {
-					col = s.tabs.Prev(col)
-					cbt++
-					if col == s.tabs.Prev(col) || col <= 0 {
-						break
-					}
-				}
-
-				if cbt > 0 {
-					seq.WriteString(ansi.CursorBackwardTab(cbt))
-					n = col - tx
-				}
-			}
-
-			if cub := ansi.CursorBackward(n); xseq == "" || len(cub) < len(xseq) {
-				xseq = cub
-			}
-
-			if useBackspace && n < len(xseq) {
-				xseq = strings.Repeat("\b", n)
-			}
+		if column != 0 {
+			cost = len("\x1b[G") + digits(tx+1)
 		}
-
-		seq.WriteString(xseq)
 	}
 
-	return seq.String(), from
+	var n int
+	var relative byte
+	if tx > fx { //nolint:nestif
+		n, relative = tx-fx, 'C'
+		if useTabs && s.tabs != nil {
+			var tabs int
+			var col int
+			for col = fx; s.tabs.Next(col) <= tx; col = s.tabs.Next(col) {
+				tabs++
+				if col == s.tabs.Next(col) || col >= s.tabs.Width()-1 {
+					break
+				}
+			}
+
+			if tabs > 0 {
+				// TODO: The linux console and some terminals such as
+				// Alacritty don't support [ansi.CHT]. Use it for many tabs
+				// when we have a way to detect this, or after 5 years when
+				// we're sure everyone has updated their terminals :P
+				seq = appendRepeat(seq, '\t', tabs)
+				n = tx - col
+				fx = col
+			}
+		}
+
+		// If we have no attribute and style changes, overwrite is cheaper.
+		if overwrite && newbuf != nil && ty >= 0 {
+			if over, ok := s.appendCells(seq, newbuf, fx, ty, n, min(cost, csiLen(n))); ok {
+				return over, fx
+			}
+		}
+	} else {
+		n, relative = fx-tx, 'D'
+		if useTabs && s.tabs != nil && s.caps.Contains(capCBT) {
+			// VT100 does not support backward tabs [ansi.CBT].
+
+			col := fx
+
+			var cbt int // cursor backward tabs count
+			for s.tabs.Prev(col) >= tx {
+				col = s.tabs.Prev(col)
+				cbt++
+				if col == s.tabs.Prev(col) || col <= 0 {
+					break
+				}
+			}
+
+			if cbt > 0 {
+				seq = appendCSI(seq, cbt, 'Z')
+				n = col - tx
+			}
+		}
+
+		if useBackspace && n < min(cost, csiLen(n)) {
+			return appendRepeat(seq, '\b', n), -1
+		}
+	}
+
+	if csiLen(n) < cost {
+		return appendCSI(seq, n, relative), -1
+	}
+	seq = append(seq, "\x1b["...)
+	seq = strconv.AppendInt(seq, int64(tx+1), 10)
+	return append(seq, column), -1
 }
 
-// moveCursor moves and returns the cursor movement sequence to move the cursor
-// to the specified position.
+// appendCells appends the content of the n cells at x, y, which moves the cursor
+// over them, if that takes less than limit bytes and no other pen than the
+// cursor has.
+func (s *TerminalRenderer) appendCells(seq []byte, newbuf *RenderBuffer, x, y, n, limit int) (_ []byte, ok bool) {
+	was := len(seq)
+	pen := &s.book.pens[s.cur.pen]
+	for i := 0; i < n; i++ {
+		cell := newbuf.CellAt(x+i, y)
+		if cell == nil || cell.Width <= 0 {
+			continue
+		}
+		if len(seq)-was+len(cell.Content) >= limit || !cell.Style.Equal(&pen.Style) || !cell.Link.Equal(&pen.Link) {
+			return nil, false
+		}
+		seq = append(seq, cell.Content...)
+		i += cell.Width - 1
+	}
+	return seq, true
+}
+
+// shortestMove returns the cursor movement sequence to move the cursor to the
+// specified position.
 // When overwrite is true, this will try to optimize the sequence by using the
 // screen cells values to move the cursor instead of using escape sequences.
 //
@@ -1949,10 +1835,12 @@ func relativeCursorMove(s *TerminalRenderer, newbuf *RenderBuffer, fx, fy, tx, t
 // use any optimizations that require the new buffer such as overwrite.
 //
 // It also returns the column of row y the sequence starts writing cells at to
-// overwrite them, or -1 if it writes none.
-func moveCursor(s *TerminalRenderer, newbuf *RenderBuffer, x, y int, overwrite bool) (seq string, from int) {
+// overwrite them, or -1 if it writes none. The sequence is valid until the next
+// call.
+func (s *TerminalRenderer) shortestMove(newbuf *RenderBuffer, x, y int, overwrite bool) (seq []byte, from int) {
 	fx, fy := s.cur.X, s.cur.Y
 	from = -1
+	seq, try := s.moveBufs[0][:0], s.moveBufs[1][:0]
 
 	if !s.flags.Contains(tRelativeCursor) {
 		width := -1 // Use -1 to indicate that we don't know the width of the screen.
@@ -1967,8 +1855,9 @@ func moveCursor(s *TerminalRenderer, newbuf *RenderBuffer, x, y int, overwrite b
 			width = newbuf.Width()
 		}
 		// Method #0: Use [ansi.CUP] if the distance is long.
-		seq = ansi.CursorPosition(x+1, y+1)
+		seq = appendCUP(seq, x, y)
 		if fx == -1 || fy == -1 || width == -1 || notLocal(width, fx, fy, x, y) {
+			s.moveBufs[0] = seq
 			return seq, from
 		}
 	}
@@ -1991,30 +1880,32 @@ func moveCursor(s *TerminalRenderer, newbuf *RenderBuffer, x, y int, overwrite b
 
 		useHardTabs := i&2 != 0
 		useBackspace := i&1 != 0
+		var at int
 
 		// Method #1: Use local movement sequences.
-		nseq1, from1 := relativeCursorMove(s, newbuf, fx, fy, x, y, overwrite, useHardTabs, useBackspace)
-		if (i == 0 && len(seq) == 0) || len(nseq1) < len(seq) {
-			seq, from = nseq1, from1
+		try, at = s.appendRelativeMove(try[:0], newbuf, fx, fy, x, y, overwrite, useHardTabs, useBackspace)
+		if (i == 0 && len(seq) == 0) || len(try) < len(seq) {
+			seq, try, from = try, seq, at
 		}
 
 		// Method #2: Use [ansi.CR] and local movement sequences.
-		nseq2, from2 := relativeCursorMove(s, newbuf, 0, fy, x, y, overwrite, useHardTabs, useBackspace)
-		nseq2 = "\r" + nseq2
-		if len(nseq2) < len(seq) {
-			seq, from = nseq2, from2
+		try = append(try[:0], '\r')
+		try, at = s.appendRelativeMove(try, newbuf, 0, fy, x, y, overwrite, useHardTabs, useBackspace)
+		if len(try) < len(seq) {
+			seq, try, from = try, seq, at
 		}
 
 		if !s.flags.Contains(tRelativeCursor) {
 			// Method #3: Use [ansi.CursorHomePosition] and local movement sequences.
-			nseq3, from3 := relativeCursorMove(s, newbuf, 0, 0, x, y, overwrite, useHardTabs, useBackspace)
-			nseq3 = ansi.CursorHomePosition + nseq3
-			if len(nseq3) < len(seq) {
-				seq, from = nseq3, from3
+			try = append(try[:0], ansi.CursorHomePosition...)
+			try, at = s.appendRelativeMove(try, newbuf, 0, 0, x, y, overwrite, useHardTabs, useBackspace)
+			if len(try) < len(seq) {
+				seq, try, from = try, seq, at
 			}
 		}
 	}
 
+	s.moveBufs = [2][]byte{seq, try}
 	return seq, from
 }
 

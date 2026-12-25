@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1956,7 +1957,16 @@ func TestPassThroughSequenceReachesTerminalOnce(t *testing.T) {
 	}
 }
 
-// The ASCII short-circuit in lineHasDrift must never change its answer.
+// lineHasDrift reports whether the renderer repaints a row of line rather than
+// diffing it.
+func lineHasDrift(m ansi.Method, line Line) bool {
+	b := newCodebook()
+	r := &row{cells: make([]code, len(line))}
+	b.read(r, line)
+	return r.drifts(m)
+}
+
+// The ASCII short-circuit in describe must never change its answer.
 // Compare against the unoptimised definition over everything the conformance
 // fuzzer can draw, plus every single byte.
 func TestDriftShortCircuitAgreesWithFullCheck(t *testing.T) {
@@ -2516,44 +2526,38 @@ func BenchmarkRenderRedrawWhole(b *testing.B) {
 	}
 }
 
-// The hashes a render leaves behind describe the screen, which is what lets the
-// next render of the same frame take them as its old hashes instead of hashing
-// the screen again. A render that changes the screen any other way forgets them.
-func TestRendererKeepsHashesOnlyWhileTheyDescribeTheScreen(t *testing.T) {
+// The rows a render leaves behind describe the screen, which is what lets the
+// next render of the same frame read only the rows touched since.
+func TestRendererKeepsRowsThatDescribeTheScreen(t *testing.T) {
 	r := NewTerminalRenderer(io.Discard, []string{"TERM=xterm-256color"})
 	r.SetFullscreen(true)
 	r.SetScrollOptim(true)
 	scr := NewScreenBuffer(8, 6)
 
-	describes := func(step string) {
+	render := func(step string) {
 		t.Helper()
-		if r.hashed != scr.RenderBuffer {
-			t.Fatalf("%s: the render did not keep the hashes of the frame it drew", step)
+		r.Render(scr.RenderBuffer)
+		if got, want := screenCells(r).Render(), scr.Render(); got != want {
+			t.Errorf("%s: the model is\n%q\nwant\n%q", step, got, want)
 		}
-		for y := range scr.Height() {
-			if r.newhash[y] != hash(&r.hasher, r.curbuf.Line(y)) {
-				t.Errorf("%s: row %d is hashed as a line the screen does not hold", step, y)
+		for y, row := range r.frame {
+			if !slices.Equal(row.cells, r.screen[y].cells) {
+				t.Errorf("%s: row %d of the frame is kept as one the screen does not show", step, y)
 			}
 		}
 	}
 
 	NewStyledString("aa\nbb\ncc\ndd").Draw(scr, scr.Bounds())
-	r.Render(scr.RenderBuffer)
-	describes("first frame")
+	render("first frame")
 
 	scr.DeleteLine(0, 1, nil)
 	NewStyledString("ee").Draw(scr, Rect(0, 5, 8, 1))
-	r.Render(scr.RenderBuffer)
-	describes("scrolled frame")
+	render("scrolled frame")
 
 	r.Erase()
 	NewStyledString("ff").Draw(scr, Rect(0, 0, 8, 1))
-	r.Render(scr.RenderBuffer)
-	if r.hashed != nil {
-		t.Error("a cleared render kept the hashes of the frame before it")
-	}
+	render("erased frame")
 
 	NewStyledString("gg").Draw(scr, Rect(0, 1, 8, 1))
-	r.Render(scr.RenderBuffer)
-	describes("frame after a clear")
+	render("frame after a clear")
 }

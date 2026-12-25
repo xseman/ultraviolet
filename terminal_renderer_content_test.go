@@ -18,18 +18,38 @@ func pointsInto(s, frame string) bool {
 	return p >= lo && p < lo+uintptr(len(frame))
 }
 
+// screenCells returns the renderer's model of the screen as cells.
+func screenCells(r *TerminalRenderer) *Buffer {
+	b := NewBuffer(r.width, len(r.screen))
+	for y, row := range r.screen {
+		for x, c := range row.cells {
+			content := string(rune(c & runeMask))
+			switch {
+			case c&clusterFlag != 0:
+				content = r.book.clusters[c&runeMask].content
+			case c&runeMask == 0:
+				content = ""
+			}
+			pen := &r.book.pens[c.pen()]
+			b.Lines[y][x] = Cell{Content: content, Style: pen.Style, Link: pen.Link, Width: r.book.width(c)}
+		}
+	}
+	return b
+}
+
 // A cell drawn from a styled string holds a substring of that string, and the
 // renderer keeps its model of the screen for as long as the screen shows it.
-// A model cell that kept the substring would keep the whole frame alive until
-// that cell changed again, so typing at the end of a line would keep one frame
-// per key. Every way a row reaches the model is covered: a diffed row, a row
-// whose last cell can't be erased with, a repainted row of wide cells, leading
-// blanks erased with EL 1 and a tail erased with EL 0.
+// A model that kept the substring would keep the whole frame alive until that
+// cell changed again, so typing at the end of a line would keep one frame per
+// key. Every way a row reaches the model is covered: a diffed row, a row whose
+// last cell can't be erased with, a repainted row of wide cells, leading blanks
+// erased with EL 1 and a tail erased with EL 0.
 func TestRendererModelDoesNotKeepFrames(t *testing.T) {
+	const link = "\x1b]8;id=1;https://x\x07l\x1b]8;;\x07"
 	frames := []string{
-		"hello     \nabcdefghij\n世界ab    \nabcdefghij\nabcdefghij\nhé        ",
-		"hello!    \nabcdeXghij\n世界abc   \n        ij\na         \nhéé       ",
-		"hello!?   \nabcdeYghij\n世界abcd  \n          \nab        \nhééé      ",
+		"hello     \nabcdefghij\n世界ab    \nabcdefghij\nabcdefghij\nhe\u0301        ",
+		"hello!    \nabcdeXghij\n世界abc   \n        ij\na         \nhe\u0301\u0301       " + link,
+		"hello!?   \nabcdeYghij\n世界abcd  \n          \nab        \nhe\u0301e\u0301e\u0301      ",
 	}
 
 	r := NewTerminalRenderer(io.Discard, []string{"TERM=xterm-256color"})
@@ -42,26 +62,33 @@ func TestRendererModelDoesNotKeepFrames(t *testing.T) {
 		if err := r.Flush(); err != nil {
 			t.Fatalf("failed to flush renderer: %v", err)
 		}
-		if got, want := r.curbuf.String(), buf.String(); got != want {
+		if got, want := screenCells(r).Render(), buf.Render(); got != want {
 			t.Fatalf("after frame %d the model is\n%q\nwant\n%q", i, got, want)
 		}
-		var kept int
-		var first string
-		for y := range r.curbuf.Height() {
-			for x, c := range r.curbuf.Line(y) {
-				for j, f := range frames[:i+1] {
-					if pointsInto(c.Content, f) {
-						if kept == 0 {
-							first = fmt.Sprintf("cell %d,%d (%q) into frame %d", x, y, c.Content, j)
-						}
-						kept++
-					}
+
+		var kept []string
+		for _, c := range r.book.clusters {
+			kept = append(kept, c.content)
+		}
+		for c := range r.book.clusterIDs {
+			kept = append(kept, c.content)
+		}
+		for _, p := range r.book.pens {
+			kept = append(kept, p.Link.URL, p.Link.Params)
+		}
+		for p := range r.book.penIDs {
+			kept = append(kept, p.link.URL, p.link.Params)
+		}
+		for _, s := range kept {
+			for j, f := range frames[:i+1] {
+				if pointsInto(s, f) {
+					t.Errorf("after frame %d, %q in the model points into frame %d", i, s, j)
 				}
 			}
 		}
-		if kept > 0 {
-			t.Errorf("after frame %d, %d cells of the model point into a frame, the first %s", i, kept, first)
-		}
+	}
+	if len(r.book.clusters) == 0 || len(r.book.pens) < 2 {
+		t.Error("the frames put no cluster or no link into the model")
 	}
 }
 
