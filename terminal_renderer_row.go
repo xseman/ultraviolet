@@ -2,6 +2,7 @@ package uv
 
 import (
 	"image/color"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -331,9 +332,7 @@ func (s *TerminalRenderer) newRow(width int) *row {
 	if n := len(s.free) - 1; n >= 0 {
 		r := s.free[n]
 		s.free = s.free[:n]
-		if len(r.cells) != width {
-			r.cells = make([]code, width)
-		}
+		r.cells = slices.Grow(r.cells[:0], width)[:width]
 		return r
 	}
 
@@ -368,8 +367,10 @@ func (s *TerminalRenderer) sweep() {
 
 // readLine returns line y of newbuf as a row.
 func (s *TerminalRenderer) readLine(newbuf *RenderBuffer, y int) *row {
-	if newbuf.book == &s.book && y < len(newbuf.rows) && newbuf.rows[y] != nil {
-		return newbuf.rows[y]
+	if newbuf.book == &s.book && y < len(newbuf.rows) {
+		if r := newbuf.rows[y]; r != nil && len(r.cells) == s.width {
+			return r
+		}
 	}
 
 	r := s.newRow(s.width)

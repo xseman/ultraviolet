@@ -962,8 +962,14 @@ func (b *RenderBuffer) CellAt(x, y int) *Cell {
 func (b *RenderBuffer) unset(y0, y1 int) {
 	for y := max(y0, 0); y < min(y1, len(b.rows)); y++ {
 		if r := b.rows[y]; r != nil {
-			b.Lines[y] = b.book.line(r)
-			b.rows[y] = nil
+			l := b.book.line(r)
+			if len(l) != len(b.Lines[y]) { // resized since, see [RenderBuffer.Resize]
+				l.cut(len(b.Lines[y]))
+				blanks := b.Lines[y][copy(b.Lines[y], l):]
+				blanks.fill(nil, 0, len(blanks))
+				l = b.Lines[y]
+			}
+			b.Lines[y], b.rows[y] = l, nil
 		}
 	}
 }
@@ -1094,12 +1100,21 @@ func (b *RenderBuffer) DeleteCellArea(x, y, n int, c *Cell, area Rectangle) {
 // Resize resizes the buffer and touches every cell it creates, since the
 // screen there still shows whatever the last render left. It also touches the
 // blanks left by a wide cell that the new right edge cuts through.
+//
+// A row drawn from a string stays as wide as it was: nearly always the next
+// thing done to a resized buffer is to draw another string into it.
 func (b *RenderBuffer) Resize(width, height int) {
 	curWidth, curHeight := b.Width(), b.Height()
-	if width != curWidth {
-		b.unset(0, curHeight)
+	clear(b.rows[min(height, len(b.rows)):])
+	for y, r := range b.rows {
+		switch {
+		case r == nil || width == curWidth:
+		case len(r.cells) != curWidth:
+			b.unset(y, y+1)
+		case r.wide && width < curWidth:
+			b.TouchLine(0, y, width)
+		}
 	}
-	b.unset(height, curHeight)
 	if width < curWidth {
 		for y := range min(curHeight, height) {
 			if lo, _ := b.Lines[y].cut(width); lo < width {

@@ -29,11 +29,12 @@ func TestRenderBufferWritesToDrawnRows(t *testing.T) {
 		"DeleteLineArea": func(b *RenderBuffer) { b.DeleteLineArea(0, 1, x, Rect(1, 0, 2, 3)) },
 		"InsertCell":     func(b *RenderBuffer) { b.InsertCell(1, 1, 1, x) },
 		"DeleteCell":     func(b *RenderBuffer) { b.DeleteCell(1, 1, 1, x) },
-		"narrower":       func(b *RenderBuffer) { b.Resize(2, 3) },
+		"narrower":       func(b *RenderBuffer) { b.Resize(3, 3) }, // through a wide cell
 		"wider":          func(b *RenderBuffer) { b.Resize(6, 3) },
+		"there and back": func(b *RenderBuffer) { b.Resize(3, 2); b.Resize(4, 3) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			const str = "abcd\nefgh\nabcd"
+			const str = "a世b\nefgh\n世世"
 			drawn, cells := NewScreenBuffer(4, 3), NewScreenBuffer(4, 3)
 			r := NewTerminalRenderer(io.Discard, nil)
 			r.DrawString(drawn, str)
@@ -42,6 +43,10 @@ func TestRenderBufferWritesToDrawnRows(t *testing.T) {
 			for _, b := range []ScreenBuffer{drawn, cells} {
 				write(b.RenderBuffer)
 				b.SetCell(1, 1, x) // a row that was moved, too
+			}
+			r.Render(drawn.RenderBuffer)
+			if got, want := screenCells(r).Render(), cells.Render(); got != want {
+				t.Errorf("the screen is\n%q\nwant\n%q", got, want)
 			}
 
 			if drawn.Bounds() != cells.Bounds() {
