@@ -1802,12 +1802,13 @@ func (s *TerminalRenderer) appendRelativeMove(seq []byte, newbuf *RenderBuffer, 
 		n, relative = tx-fx, 'C'
 		if useTabs && s.tabs != nil {
 			var tabs int
-			var col int
-			for col = fx; s.tabs.Next(col) <= tx; col = s.tabs.Next(col) {
+			col := fx
+			for next := s.tabs.Next(col); next <= tx; next = s.tabs.Next(col) {
 				tabs++
-				if col == s.tabs.Next(col) || col >= s.tabs.Width()-1 {
+				if next == col { // the last column
 					break
 				}
+				col = next
 			}
 
 			if tabs > 0 {
@@ -1835,10 +1836,10 @@ func (s *TerminalRenderer) appendRelativeMove(seq []byte, newbuf *RenderBuffer, 
 			col := fx
 
 			var cbt int // cursor backward tabs count
-			for s.tabs.Prev(col) >= tx {
-				col = s.tabs.Prev(col)
+			for prev := s.tabs.Prev(col); prev >= tx; prev = s.tabs.Prev(col) {
+				col = prev
 				cbt++
-				if col == s.tabs.Prev(col) || col <= 0 {
+				if col <= 0 {
 					break
 				}
 			}

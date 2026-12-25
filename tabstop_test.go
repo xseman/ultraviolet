@@ -1,6 +1,7 @@
 package uv
 
 import (
+	"math/rand/v2"
 	"testing"
 )
 
@@ -293,4 +294,46 @@ func TestTabStopsResizeEdgeCases(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestTabStopsFind compares Find, which looks at eight columns at once, with a
+// walk from column to column.
+func TestTabStopsFind(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec
+	for range 300 {
+		ts := NewTabStops(1+r.IntN(90), 1<<r.IntN(4))
+		if r.IntN(4) == 0 {
+			ts.Clear()
+		}
+		for range r.IntN(12) {
+			ts.Set(r.IntN(ts.Width()))
+			ts.Reset(r.IntN(ts.Width()))
+		}
+		ts.Resize(1 + r.IntN(90))
+
+		for from := -2; from < ts.Width()+12; from++ {
+			for delta := -2; delta <= 2; delta++ {
+				want := from
+				for n := 0; n < delta; {
+					if want >= ts.Width()-1 {
+						break
+					}
+					if want++; ts.IsStop(want) {
+						n++
+					}
+				}
+				for n := 0; n > delta; {
+					if want < 1 {
+						break
+					}
+					if want--; ts.IsStop(want) {
+						n--
+					}
+				}
+				if got := ts.Find(from, delta); got != want {
+					t.Fatalf("width %d, stops %b: Find(%d, %d) = %d, want %d", ts.Width(), ts.stops, from, delta, got, want)
+				}
+			}
+		}
+	}
 }

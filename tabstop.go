@@ -1,11 +1,13 @@
 package uv
 
+import "math/bits"
+
 // DefaultTabInterval is the default tab interval.
 const DefaultTabInterval = 8
 
 // TabStops represents horizontal line tab stops.
 type TabStops struct {
-	stops    []int
+	stops    []int // a bit for each column, eight of them in one
 	interval int
 	width    int
 }
@@ -74,38 +76,37 @@ func (ts TabStops) Prev(col int) int {
 // If delta is negative, it returns the previous tab stop before the given column.
 // If delta is zero, it returns the given column.
 func (ts TabStops) Find(col, delta int) int {
-	if delta == 0 {
-		return col
+	for ; delta > 0 && col < ts.width-1; delta-- {
+		col = ts.next(col)
 	}
-
-	var prev bool
-	count := delta
-	if count < 0 {
-		count = -count
-		prev = true
+	for ; delta < 0 && col > 0; delta++ {
+		col = ts.prev(col)
 	}
-
-	for count > 0 {
-		if !prev {
-			if col >= ts.width-1 {
-				return col
-			}
-
-			col++
-		} else {
-			if col < 1 {
-				return col
-			}
-
-			col--
-		}
-
-		if ts.IsStop(col) {
-			count--
-		}
-	}
-
 	return col
+}
+
+// next returns the first tab stop after col, or the last column.
+func (ts *TabStops) next(col int) int {
+	col = max(col+1, 0)
+	for i := col >> 3; i < len(ts.stops); i++ {
+		if stops := ts.stops[i] >> (col & 7); stops != 0 {
+			return min(col+bits.TrailingZeros(uint(stops)), ts.width-1) //nolint:gosec
+		}
+		col = (i + 1) << 3
+	}
+	return ts.width - 1
+}
+
+// prev returns the last tab stop before col, or the first column.
+func (ts *TabStops) prev(col int) int {
+	col = min(col, len(ts.stops)<<3) - 1
+	for i := col >> 3; i >= 0; i-- {
+		if stops := ts.stops[i] & (2<<(col&7) - 1); stops != 0 {
+			return i<<3 + bits.Len(uint(stops)) - 1 //nolint:gosec
+		}
+		col = i<<3 - 1
+	}
+	return 0
 }
 
 // Set adds a tab stop at the given column.
@@ -127,7 +128,7 @@ func (ts *TabStops) Clear() {
 
 // mask returns the mask for the given column.
 func (ts *TabStops) mask(col int) int {
-	return 1 << (col & (ts.interval - 1))
+	return 1 << (col & 7)
 }
 
 // init initializes the tab stops starting from col until width.
