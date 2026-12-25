@@ -1,6 +1,8 @@
 package uv
 
 import (
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -646,9 +648,7 @@ func TestLineRenderLine(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			l := tt.setup()
-			var sb strings.Builder
-			renderLine(&sb, l)
-			output := sb.String()
+			output := l.Render()
 			if tt.validate != nil {
 				tt.validate(t, output)
 			}
@@ -722,6 +722,83 @@ func TestRenderLineWideCellTail(t *testing.T) {
 	}
 	if w := uniseg.StringWidth(visible); w != 6 {
 		t.Errorf("Render() visible width = %d, want 6; output=%q", w, output)
+	}
+}
+
+// TestLineRenderer checks that a line rendered as its cells come is what
+// rendering it whole gives, with blanks after it and without the blanks at its
+// end.
+func TestLineRenderer(t *testing.T) {
+	red := Style{Fg: ansi.Red, Attrs: AttrBold}
+	link := Link{URL: "https://example.com", Params: "id=1"}
+	cells := []Cell{
+		EmptyCell,
+		{},
+		{Content: "a", Width: 1},
+		{Content: "b", Width: 1, Style: red},
+		{Content: " ", Width: 1, Style: red},
+		{Content: "c", Width: 1, Link: link},
+		{Content: " ", Width: 1, Link: link},
+		{Content: "d", Width: 1, Style: red, Link: link},
+		{Content: "世", Width: 2},
+	}
+
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		l := make(Line, rnd.IntN(12))
+		for i := range l {
+			l[i] = cells[rnd.IntN(len(cells))]
+		}
+		used := len(l)
+		for used > 0 && (l[used-1] == EmptyCell || l[used-1].IsZero()) {
+			used--
+		}
+
+		var r LineRenderer
+		for i := range l {
+			if c := &l[i]; c.Width == 1 && len(c.Content) == 1 && rnd.IntN(2) == 0 {
+				r.WriteText([]byte(c.Content), &c.Style, &c.Link)
+			} else {
+				r.Write(l[i : i+1])
+			}
+		}
+
+		if got, want := r.Render(0), l.Render(); got != want {
+			t.Fatalf("%v: rendered %q, want %q", l, got, want)
+		}
+		if got, want := r.Render(3), slices.Concat(l, NewLine(3)).Render(); got != want {
+			t.Fatalf("%v and 3 blanks: rendered %q, want %q", l, got, want)
+		}
+		if got, want := r.RenderTrimmed(), l[:used].Render(); got != want {
+			t.Fatalf("%v trimmed: rendered %q, want %q", l, got, want)
+		}
+	}
+}
+
+// TestLineFill checks that filling a run of cells is setting each of them,
+// wide cells across its ends included.
+func TestLineFill(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		got := NewLine(8)
+		for range 6 {
+			got.Set(rnd.IntN(8), &Cell{Content: "x", Width: 1 + rnd.IntN(3), Style: Style{Attrs: AttrBold}})
+		}
+		want := slices.Clone(got)
+		c := &Cell{Content: "y", Width: 1}
+		if rnd.IntN(2) == 0 {
+			c = nil
+		}
+
+		x0, x1 := rnd.IntN(12)-2, rnd.IntN(12)-2
+		got.fill(c, x0, x1)
+		for x := x0; x < x1; x++ {
+			want.Set(x, c)
+		}
+
+		if !slices.Equal(got, want) {
+			t.Fatalf("filling %d to %d gives %v, want %v", x0, x1, got, want)
+		}
 	}
 }
 
