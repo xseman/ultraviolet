@@ -771,10 +771,6 @@ type RenderBuffer struct {
 	// length rather than checking it at every read.
 	Touched []*LineData
 
-	// set holds the first cell of the line [RenderBuffer.SetLine] put in each
-	// row. A row that holds another line by now is not set.
-	set []*Cell
-
 	// rows are the rows [TerminalRenderer.DrawString] put in place of Lines, nil
 	// for the others, and book is what their codes stand for.
 	rows []*row
@@ -812,35 +808,6 @@ func (b *RenderBuffer) Touch(x, y int) {
 	b.TouchLine(x, y, 0)
 }
 
-// SetLine puts l in place of row y and marks the row touched. The buffer keeps
-// l itself, not a copy: l is as wide as the buffer, and its cells do not change
-// from here on, so a caller can keep a drawn line and set it again, in another
-// row or a later frame. Two rows holding the same line therefore hold equal
-// cells, which the renderer can tell without comparing them.
-//
-// The methods of the RenderBuffer put a copy in the row before they change it.
-// The renderer holds on to l for a while after the row shows something else.
-func (b *RenderBuffer) SetLine(y int, l Line) {
-	if y < 0 || y >= len(b.Lines) {
-		return
-	}
-
-	b.Lines[y] = l
-	b.TouchLine(0, y, len(l))
-	if len(b.set) < len(b.Lines) {
-		b.set = append(b.set, make([]*Cell, len(b.Lines)-len(b.set))...)
-	}
-	b.set[y] = nil
-	if len(l) > 0 {
-		b.set[y] = &l[0]
-	}
-}
-
-// isSet reports whether row y holds a line [RenderBuffer.SetLine] put there.
-func (b *RenderBuffer) isSet(y int) bool {
-	return y < len(b.set) && b.set[y] != nil && len(b.Lines[y]) > 0 && b.set[y] == &b.Lines[y][0]
-}
-
 // Line returns the line at the given y position, or nil if there is none.
 func (b *RenderBuffer) Line(y int) Line {
 	b.unset(y, y+1)
@@ -854,20 +821,14 @@ func (b *RenderBuffer) CellAt(x, y int) *Cell {
 	return b.Buffer.CellAt(x, y)
 }
 
-// unset gives the rows [y0, y1) lines of their own, which can be written to: a
-// copy of a set line, or the cells of a row drawn from a string.
+// unset puts the cells of the rows [y0, y1) that were drawn from a string in
+// Lines, where they can be written to.
 func (b *RenderBuffer) unset(y0, y1 int) {
 	for y := max(y0, 0); y < min(y1, len(b.rows)); y++ {
 		if r := b.rows[y]; r != nil {
 			b.Lines[y] = b.book.line(r)
 			b.rows[y] = nil
 		}
-	}
-	for y := max(y0, 0); y < min(y1, len(b.set), len(b.Lines)); y++ {
-		if b.isSet(y) {
-			b.Lines[y] = slices.Clone(b.Lines[y])
-		}
-		b.set[y] = nil
 	}
 }
 

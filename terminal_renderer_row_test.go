@@ -13,8 +13,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// A set line stays as it was given: another row or the renderer may hold it.
-func TestRenderBufferLeavesSetLine(t *testing.T) {
+// Whatever writes to a buffer does to rows drawn from a string what it does to
+// their cells.
+func TestRenderBufferWritesToDrawnRows(t *testing.T) {
 	x := &Cell{Content: "x", Width: 1}
 	for name, write := range map[string]func(b *RenderBuffer){
 		"SetCell":        func(b *RenderBuffer) { b.SetCell(1, 1, x) },
@@ -32,21 +33,24 @@ func TestRenderBufferLeavesSetLine(t *testing.T) {
 		"wider":          func(b *RenderBuffer) { b.Resize(6, 3) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			line := NewLine(4)
-			for i := range line {
-				line[i].Content = string(rune('a' + i))
-			}
-			want := slices.Clone(line)
-			b := NewRenderBuffer(4, 3)
-			for y := range 3 {
-				b.SetLine(y, line)
+			const str = "abcd\nefgh\nabcd"
+			drawn, cells := NewScreenBuffer(4, 3), NewScreenBuffer(4, 3)
+			r := NewTerminalRenderer(io.Discard, nil)
+			r.DrawString(drawn, str)
+			NewStyledString(str).Draw(cells, cells.Bounds())
+
+			for _, b := range []ScreenBuffer{drawn, cells} {
+				write(b.RenderBuffer)
+				b.SetCell(1, 1, x) // a row that was moved, too
 			}
 
-			write(b)
-			b.SetCell(1, 1, x) // a row that was moved, too
-
-			if !slices.Equal(line, want) {
-				t.Errorf("the line is now %q", line)
+			if drawn.Bounds() != cells.Bounds() {
+				t.Fatalf("the size is %v, want %v", drawn.Bounds(), cells.Bounds())
+			}
+			for y := range cells.Height() {
+				if got, want := drawn.Line(y), cells.Line(y); !slices.Equal(got, want) {
+					t.Errorf("row %d is %q, want %q", y, got.Render(), want.Render())
+				}
 			}
 		})
 	}
@@ -117,26 +121,17 @@ func scrollFrames(n int) []string {
 	return frames
 }
 
-// The frames of two programs whose rows come as parsed lines, which a caller
-// that caches them hands over again and again, against the rows that changed
-// being drawn into the buffer each time.
-func BenchmarkRenderLines(b *testing.B) {
+// The frames of two programs drawn as whole strings, against the rows that
+// changed being drawn into the buffer each time.
+func BenchmarkRenderStrings(b *testing.B) {
 	const w, h = 200, 50
 	for name, frames := range map[string][]string{"typing": typingFrames(64), "scroll": scrollFrames(64)} {
 		rows := make([][]string, len(frames))
-		parsed := map[string]Line{}
 		for i, frame := range frames {
 			rows[i] = strings.Split(frame, "\n")[:h]
-			for _, row := range rows[i] {
-				if parsed[row] == nil {
-					buf := NewScreenBuffer(w, 1)
-					NewStyledString(row).Draw(buf, buf.Bounds())
-					parsed[row] = buf.Lines[0]
-				}
-			}
 		}
 
-		for _, mode := range []string{"set", "draw"} {
+		for _, mode := range []string{"string", "rows"} {
 			b.Run(name+"/"+mode, func(b *testing.B) {
 				r := NewTerminalRenderer(io.Discard, []string{"TERM=xterm-256color"})
 				r.SetFullscreen(true)
@@ -146,15 +141,14 @@ func BenchmarkRenderLines(b *testing.B) {
 				was := make([]string, h)
 				b.ReportAllocs()
 				for i := 0; b.Loop(); i++ {
-					for y, row := range rows[i%len(rows)] {
-						if row == was[y] {
-							continue
-						}
-						was[y] = row
-						if mode == "set" {
-							buf.SetLine(y, parsed[row])
-						} else {
-							NewStyledString(row).Draw(buf, Rect(0, y, w, 1))
+					if mode == "string" {
+						r.DrawString(buf, frames[i%len(frames)])
+					} else {
+						for y, row := range rows[i%len(rows)] {
+							if row != was[y] {
+								was[y] = row
+								NewStyledString(row).Draw(buf, Rect(0, y, w, 1))
+							}
 						}
 					}
 					r.Render(buf.RenderBuffer)

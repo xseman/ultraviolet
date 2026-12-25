@@ -208,10 +208,6 @@ type row struct {
 	// not have the same width under every width method.
 	wide, unsure bool
 
-	// line is the line the row was read from if it was given to
-	// [RenderBuffer.SetLine], and so holds the same cells for good.
-	line Line
-
 	// source is what [TerminalRenderer.DrawString] read the row from, open the
 	// pen it leaves in use, and last the last string that had it, 0 if none.
 	source source
@@ -330,8 +326,8 @@ func (s *TerminalRenderer) newRow(width int) *row {
 }
 
 // sweep frees the rows neither the screen nor the frame shows, nor one of the
-// last two strings drawn. Until then those read from strings and from set lines
-// are at hand for a frame that shows one again.
+// last two strings drawn. Until then those read from strings are at hand for a
+// frame that shows one again.
 func (s *TerminalRenderer) sweep() {
 	for _, rows := range [...][]*row{s.screen, s.frame, {s.blank}} {
 		for _, r := range rows {
@@ -343,10 +339,6 @@ func (s *TerminalRenderer) sweep() {
 
 	for _, r := range s.rows {
 		if !r.live && (r.last == 0 || r.last < s.strings-1) {
-			if r.line != nil {
-				delete(s.lines, &r.line[0])
-				r.line = nil
-			}
 			if r.last > 0 {
 				delete(s.texts, r.source)
 				r.source, r.last = source{}, 0
@@ -363,21 +355,8 @@ func (s *TerminalRenderer) readLine(newbuf *RenderBuffer, y int) *row {
 		return newbuf.rows[y]
 	}
 
-	line := newbuf.Line(y)
-	set := newbuf.isSet(y)
-	if set {
-		r := s.lines[&line[0]]
-		if r != nil && len(r.line) == len(line) && len(r.cells) == s.width {
-			return r
-		}
-	}
-
 	r := s.newRow(s.width)
-	s.book.read(r, line)
-	if set {
-		r.line = line
-		s.lines[&line[0]] = r
-	}
+	s.book.read(r, newbuf.Line(y))
 	return r
 }
 
@@ -461,12 +440,10 @@ func (s *TerminalRenderer) trimCodebook() {
 	for _, r := range s.screen {
 		r.live = true
 	}
-	clear(s.lines)
 	clear(s.texts)
 	rows := s.rows
 	s.rows, s.free = nil, nil
 	for _, r := range rows {
-		r.line = nil
 		if r.last < s.strings-1 {
 			r.source, r.last = source{}, 0
 		}

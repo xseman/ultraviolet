@@ -175,7 +175,6 @@ type TerminalRenderer struct {
 	booked int                // how much book held when it was last trimmed
 	rows   []*row             // every row there is
 	free   []*row             // the rows nothing uses
-	lines  map[*Cell]*row     // the rows read from set lines, by the first cell of the line
 	blank  *row               // the last row of blanks asked for
 	steps  map[uint64]penStep // how to get from one pen to another, see [TerminalRenderer.updatePen]
 	erased []code             // what [TerminalRenderer.transformLine] left of a row it erased the start of
@@ -216,7 +215,6 @@ func NewTerminalRenderer(w io.Writer, env []string) (s *TerminalRenderer) {
 	s.cur = cursor{Position: Pos(-1, -1)} // start at -1 to force a move
 	s.saved = s.cur
 	s.book = newCodebook()
-	s.lines = make(map[*Cell]*row)
 	s.texts = make(map[source]*row)
 	s.steps = make(map[uint64]penStep)
 	return
