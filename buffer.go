@@ -803,6 +803,20 @@ func (b *RenderBuffer) Touch(x, y int) {
 	b.TouchLine(x, y, 0)
 }
 
+// SetLine puts l in place of row y and marks the row touched. The buffer keeps
+// l itself, not a copy: l is as wide as the buffer, and its cells do not change
+// from here on, so a caller can keep a drawn line and set it again, in another
+// row or a later frame. Two rows holding the same line therefore hold equal
+// cells, which the renderer can tell without comparing them.
+func (b *RenderBuffer) SetLine(y int, l Line) {
+	if y < 0 || y >= len(b.Lines) {
+		return
+	}
+
+	b.Lines[y] = l
+	b.TouchLine(0, y, len(l))
+}
+
 // TouchedLines returns the number of touched lines in the buffer.
 func (b *RenderBuffer) TouchedLines() int {
 	count := 0
