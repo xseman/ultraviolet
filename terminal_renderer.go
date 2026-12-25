@@ -685,6 +685,15 @@ func (s *TerminalRenderer) updatePen(pen uint32) {
 		return
 	}
 
+	if s.profile == colorprofile.TrueColor {
+		seq := s.book.appendStep(s.buf.AvailableBuffer(), &s.book.pens[s.cur.pen], &s.book.pens[pen])
+		if seq != nil {
+			_, _ = s.buf.Write(seq)
+			s.cur.pen = pen
+			return
+		}
+	}
+
 	key := uint64(s.cur.pen)<<32 | uint64(pen)
 	step, ok := s.steps[key]
 	if !ok {
@@ -700,27 +709,21 @@ func (s *TerminalRenderer) updatePen(pen uint32) {
 
 // penStep works out how to get from one pen to another.
 func (s *TerminalRenderer) penStep(from, to uint32) (step penStep) {
-	was, next := s.book.pens[from], s.book.pens[to]
+	oldStyle, oldLink := s.book.style(from), s.book.link(from)
+	newStyle, newLink := s.book.style(to), s.book.link(to)
 
 	// Downsample pen when we don't have a [colorprofile.TrueColor],
 	// otherwise, use the original style.
-	newStyle := ConvertStyle(next.Style, s.profile)
-	newLink := ConvertLink(next.Link, s.profile)
-	oldStyle := ConvertStyle(was.Style, s.profile)
-	oldLink := ConvertLink(was.Link, s.profile)
-
-	if !newStyle.Equal(&oldStyle) {
-		step.seq = newStyle.Diff(&oldStyle)
-		if newStyle.IsZero() && len(step.seq) > len(ansi.ResetStyle) {
-			step.seq = ansi.ResetStyle
-		}
-		was.Style = next.Style // Copy the original style
+	was, next := ConvertStyle(oldStyle, s.profile), ConvertStyle(newStyle, s.profile)
+	if !next.Equal(&was) {
+		step.seq = next.Diff(&was)
+		oldStyle = newStyle
 	}
-	if !newLink.Equal(&oldLink) {
-		step.seq += ansi.SetHyperlink(newLink.URL, newLink.Params)
-		was.Link = next.Link // Copy the original link
+	if link := ConvertLink(newLink, s.profile); link != ConvertLink(oldLink, s.profile) {
+		step.seq += ansi.SetHyperlink(link.URL, link.Params)
+		oldLink = newLink
 	}
-	step.pen = s.book.pen(&was.Style, &was.Link)
+	step.pen = s.book.pen(&oldStyle, &oldLink)
 	return step
 }
 

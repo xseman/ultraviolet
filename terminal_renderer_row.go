@@ -48,22 +48,29 @@ func (c code) isWidePlaceholder() bool {
 	return c&widthMask == 0
 }
 
-// pen is a style and link cells are drawn with.
+// pen is a style and link cells are drawn with, small and without pointers: a
+// frame can have a new one for every other cell.
 type pen struct {
-	Style Style
-	Link  Link
-
-	// clears is whether a blank in this pen can be drawn by erasing.
-	clears bool
+	hues             [3]hue // of the text, the background and the underline
+	link             uint32 // the index into [codebook.links]
+	underline, attrs uint8
 }
 
-// penKey is a [pen] as a map key. A color is its value and which of the kinds
-// an SGR sequence tells apart it is: none, basic, indexed or RGB.
-type penKey struct {
-	colors           [3]uint64
-	kinds            [3]uint8
-	underline, attrs uint8
-	link             Link
+// hue is a color as a number: 0 for none, or in the upper byte which kind it is
+// and below that its value, for [otherHue] the index into [codebook.others].
+type hue uint32
+
+const (
+	basicHue   hue = 1 << 24
+	indexedHue hue = 2 << 24
+	rgbHue     hue = 3 << 24
+	otherHue   hue = 4 << 24 // no opaque color of 8 bits a channel
+	hueKind    hue = 0xff << 24
+)
+
+// rgb returns the hue of an opaque color.
+func rgb(r, g, b uint8) hue {
+	return rgbHue | hue(r)<<16 | hue(g)<<8 | hue(b)
 }
 
 // cluster is the content of a cell that is no single rune.
@@ -74,8 +81,13 @@ type cluster struct {
 
 // codebook holds what the codes of a renderer stand for.
 type codebook struct {
-	pens     []pen
-	penIDs   map[penKey]uint32
+	pens   []pen
+	penIDs map[pen]uint32
+	// links and others are the links and the colors that pens are an index of.
+	links    []Link
+	linkIDs  map[Link]uint32
+	others   []color.Color
+	otherIDs map[color.RGBA64]uint32
 	clusters []cluster
 	// clusterIDs finds the index of a cluster.
 	clusterIDs map[cluster]uint32
@@ -86,57 +98,238 @@ type codebook struct {
 	unsure [1024]uint32
 	// unsureClusters is the same for each of clusters.
 	unsureClusters []bool
-
-	// steps holds the pen in use after an escape sequence, see [codebook.step].
-	steps map[source]uint32
 }
 
 // newCodebook returns a codebook whose pen 0 is no style and no link.
 func newCodebook() codebook {
-	b := codebook{
-		penIDs:     make(map[penKey]uint32),
+	return codebook{
+		pens:       []pen{{}},
+		penIDs:     make(map[pen]uint32),
+		links:      []Link{{}},
+		linkIDs:    make(map[Link]uint32),
+		otherIDs:   make(map[color.RGBA64]uint32),
 		clusterIDs: make(map[cluster]uint32),
-		steps:      make(map[source]uint32),
 	}
-	b.pen(&Style{}, &Link{})
-	return b
 }
 
 // pen returns the index of the pen with the given style and link.
 func (b *codebook) pen(style *Style, link *Link) uint32 {
-	key := penKey{underline: uint8(style.Underline), attrs: style.Attrs, link: *link}
+	p := pen{underline: uint8(style.Underline), attrs: style.Attrs}
 	for i, c := range [...]color.Color{style.Fg, style.Bg, style.UnderlineColor} {
-		switch c := c.(type) {
-		case nil:
-		case ansi.BasicColor:
-			key.kinds[i], key.colors[i] = 1, uint64(c)
-		case ansi.IndexedColor:
-			key.kinds[i], key.colors[i] = 2, uint64(c)
-		default:
-			r, g, bl, a := c.RGBA()
-			key.kinds[i], key.colors[i] = 3, uint64(r)<<48|uint64(g)<<32|uint64(bl)<<16|uint64(a)
+		p.hues[i] = b.hue(c)
+	}
+	if !link.IsZero() {
+		id, ok := b.linkIDs[*link]
+		if !ok {
+			id = uint32(len(b.links))
+			// The strings of a cell are often parts of a whole frame.
+			own := Link{URL: strings.Clone(link.URL), Params: strings.Clone(link.Params)}
+			b.links = append(b.links, own)
+			b.linkIDs[own] = id
 		}
+		p.link = id
+	}
+	return b.penID(p)
+}
+
+// penID returns the index of a pen.
+func (b *codebook) penID(p pen) uint32 {
+	if p == (pen{}) { // half of the sequences in a frame reset it
+		return 0
 	}
 
-	id, ok := b.penIDs[key]
+	id, ok := b.penIDs[p]
 	if !ok {
 		id = uint32(len(b.pens))
-		// The strings of a cell are often parts of a whole frame.
-		own := Link{URL: strings.Clone(link.URL), Params: strings.Clone(link.Params)}
-		key.link = own
-		b.pens = append(b.pens, pen{Style: *style, Link: own, clears: clears(style, link)})
-		b.penIDs[key] = id
+		b.pens = append(b.pens, p)
+		b.penIDs[p] = id
 	}
 	return id
 }
 
-// clears returns whether a blank of the given style and link can be drawn by
-// clearing commands like [ansi.EL]. That needs a terminal that erases with the
-// background color (bce), as all xterm-compatible ones do.
-func clears(style *Style, link *Link) bool {
-	return style.Underline == UnderlineNone &&
-		style.Attrs&^(AttrBold|AttrFaint|AttrItalic|AttrBlink|AttrRapidBlink) == 0 &&
-		link.IsZero()
+// hue returns a color as a number.
+func (b *codebook) hue(c color.Color) hue {
+	switch c := c.(type) {
+	case nil:
+		return 0
+	case ansi.BasicColor:
+		return basicHue | hue(c)
+	case ansi.IndexedColor:
+		return indexedHue | hue(c)
+	}
+
+	r, g, bl, a := c.RGBA()
+	if a == 0xffff && r == r&0xff*0x101 && g == g&0xff*0x101 && bl == bl&0xff*0x101 {
+		return rgb(uint8(r), uint8(g), uint8(bl)) //nolint:gosec
+	}
+	key := color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(bl), A: uint16(a)} //nolint:gosec
+	id, ok := b.otherIDs[key]
+	if !ok {
+		id = uint32(len(b.others))
+		b.others = append(b.others, c)
+		b.otherIDs[key] = id
+	}
+	return otherHue | hue(id)
+}
+
+// color returns the color a hue stands for.
+func (b *codebook) color(h hue) color.Color {
+	switch h & hueKind {
+	case 0:
+		return nil
+	case basicHue:
+		return ansi.BasicColor(h) //nolint:gosec // the lowest byte
+	case indexedHue:
+		return ansi.IndexedColor(h) //nolint:gosec // the lowest byte
+	case rgbHue:
+		return color.RGBA{R: uint8(h >> 16), G: uint8(h >> 8), B: uint8(h), A: 0xff} //nolint:gosec
+	default:
+		return b.others[h&^hueKind]
+	}
+}
+
+// style returns the style of a pen.
+func (b *codebook) style(id uint32) Style {
+	p := &b.pens[id]
+	return Style{
+		Fg:             b.color(p.hues[0]),
+		Bg:             b.color(p.hues[1]),
+		UnderlineColor: b.color(p.hues[2]),
+		Underline:      Underline(p.underline),
+		Attrs:          p.attrs,
+	}
+}
+
+// link returns the link of a pen.
+func (b *codebook) link(id uint32) Link {
+	return b.links[b.pens[id].link]
+}
+
+// clears returns whether a blank in this pen can be drawn by clearing commands
+// like [ansi.EL]. That needs a terminal that erases with the background color
+// (bce), as all xterm-compatible ones do.
+func (p *pen) clears() bool {
+	return p.underline == uint8(UnderlineNone) &&
+		p.attrs&^(AttrBold|AttrFaint|AttrItalic|AttrBlink|AttrRapidBlink) == 0 && p.link == 0
+}
+
+// readSGR applies the SGR sequence str starts with to p, as [ReadStyle] does,
+// and returns its length. It returns 0, and p is of no use then, for what it
+// leaves to ReadStyle: anything else and the less common sequences.
+func (p *pen) readSGR(str string) int {
+	if len(str) < 3 || str[0] != ansi.ESC || str[1] != '[' {
+		return 0
+	}
+
+	var params [16]uint8
+	last, end := 0, 2
+	for ; end < len(str) && str[end] != 'm'; end++ {
+		switch c := str[end]; {
+		case c >= '0' && c <= '9':
+			v := uint(params[last])*10 + uint(c-'0')
+			if v > 0xff {
+				return 0
+			}
+			params[last] = uint8(v)
+		case c == ';' && last < len(params)-1:
+			last++
+		default:
+			return 0
+		}
+	}
+	if end == len(str) {
+		return 0
+	}
+
+	for i := 0; i <= last; i++ {
+		switch v := params[i]; v {
+		case 0:
+			*p = pen{link: p.link}
+		case 1:
+			p.attrs |= AttrBold
+		case 2:
+			p.attrs |= AttrFaint
+		case 3:
+			p.attrs |= AttrItalic
+		case 4:
+			p.underline = uint8(UnderlineSingle)
+		case 7:
+			p.attrs |= AttrReverse
+		case 9:
+			p.attrs |= AttrStrikethrough
+		case 22:
+			p.attrs &^= AttrBold | AttrFaint
+		case 23:
+			p.attrs &^= AttrItalic
+		case 24:
+			p.underline = uint8(UnderlineNone)
+		case 27:
+			p.attrs &^= AttrReverse
+		case 29:
+			p.attrs &^= AttrStrikethrough
+		case 30, 31, 32, 33, 34, 35, 36, 37, 40, 41, 42, 43, 44, 45, 46, 47:
+			p.hues[v/10-3] = basicHue | hue(v%10)
+		case 90, 91, 92, 93, 94, 95, 96, 97, 100, 101, 102, 103, 104, 105, 106, 107:
+			p.hues[v/10-9] = basicHue | hue(v%10+8)
+		case 39, 49:
+			p.hues[v/10-3] = 0
+		case 38, 48:
+			c := params[i+1:]
+			switch h := &p.hues[v/10-3]; {
+			case i+2 <= last && c[0] == 5:
+				*h = indexedHue | hue(c[1])
+				i += 2
+			case i+4 <= last && c[0] == 2:
+				*h = rgb(c[1], c[2], c[3])
+				i += 4
+			default:
+				return 0
+			}
+		default:
+			return 0
+		}
+	}
+	return end + 1
+}
+
+// appendStep appends what takes a terminal from one pen to another in true
+// color, as [Style.AppendDiff] does. It returns nil for pens it leaves to that:
+// with another link, or with colors that are not the same but may look so.
+func (b *codebook) appendStep(dst []byte, from, to *pen) []byte {
+	if from.link != to.link {
+		return nil
+	}
+	if *to == (pen{link: to.link}) {
+		return append(dst, ansi.ResetStyle...)
+	}
+
+	dst = append(dst, "\x1b["...)
+	start := len(dst)
+	for i, h := range to.hues {
+		was := from.hues[i]
+		switch kind := '3' + byte(i); { //nolint:gosec
+		case h == was:
+		case h&hueKind == rgbHue && (was == 0 || was&hueKind == rgbHue):
+			dst = append(dst, kind, '8', ';', '2', ';')
+			dst = append(appendUint8(dst, uint8(h>>16)), ';') //nolint:gosec
+			dst = append(appendUint8(dst, uint8(h>>8)), ';')  //nolint:gosec
+			dst = append(appendUint8(dst, uint8(h)), ';')     //nolint:gosec
+		case h != 0 && was != 0 && h&hueKind != was&hueKind:
+			return nil
+		default:
+			dst = appendColor(dst, b.color(h), kind)
+		}
+	}
+	if from.attrs != to.attrs || from.underline != to.underline {
+		s := Style{Underline: Underline(to.underline), Attrs: to.attrs}
+		dst = s.appendAttrs(dst, &Style{Underline: Underline(from.underline), Attrs: from.attrs})
+	}
+
+	if len(dst) == start { // an underline style without a code
+		return append(dst, 'm')
+	}
+	dst[len(dst)-1] = 'm'
+	return dst
 }
 
 // symbol returns the lower half of a cell's code.
@@ -175,7 +368,7 @@ func (b *codebook) width(c code) int {
 
 // canClear returns whether the cell is a blank that clearing commands draw.
 func (b *codebook) canClear(c code) bool {
-	return c&symbolMask == emptyCode && b.pens[c.pen()].clears
+	return c&symbolMask == emptyCode && b.pens[c.pen()].clears()
 }
 
 // isUnsure returns whether [ansi.WcWidth] and [ansi.GraphemeWidth] measure the
@@ -448,10 +641,15 @@ func (s *TerminalRenderer) trimCodebook() {
 	s.frameOf = nil
 	s.frame = s.frame[:0]
 	s.blank = nil
-	pen := func(id uint32) uint32 {
-		return s.book.pen(&old.pens[id].Style, &old.pens[id].Link)
+	ids := make([]uint32, len(old.pens)) // the new index of each pen, 0 until it has one
+	renew := func(id uint32) uint32 {
+		if ids[id] == 0 && id > 0 {
+			style, link := old.style(id), old.link(id)
+			ids[id] = s.book.pen(&style, &link)
+		}
+		return ids[id]
 	}
-	s.cur.pen, s.saved.pen = pen(s.cur.pen), pen(s.saved.pen)
+	s.cur.pen, s.saved.pen = renew(s.cur.pen), renew(s.saved.pen)
 
 	// The rows that stay are changed in place, as the buffer drawn last holds
 	// some: those of the screen and of the last strings.
@@ -476,12 +674,12 @@ func (s *TerminalRenderer) trimCodebook() {
 				cl := &old.clusters[c&runeMask]
 				symbol = s.book.symbol(cl.content, cl.width)
 			}
-			r.cells[x] = symbol.withPen(pen(c.pen()))
+			r.cells[x] = symbol.withPen(renew(c.pen()))
 		}
 		s.book.describe(r)
 		s.rows = append(s.rows, r)
 		if r.last > 0 {
-			r.source.pen, r.open = pen(r.source.pen), pen(r.open)
+			r.source.pen, r.open = renew(r.source.pen), renew(r.open)
 			s.texts[r.source] = r
 		}
 	}

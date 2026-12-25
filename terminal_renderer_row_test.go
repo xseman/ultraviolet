@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"io"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -58,6 +59,58 @@ func TestRenderBufferWritesToDrawnRows(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPenSequences holds what pens read and write themselves to ReadStyle and
+// to the diff of their styles, over random sequences one after another.
+func TestPenSequences(t *testing.T) {
+	params := strings.Fields(`0 1 2 3 4 5 6 7 8 9 21 22 23 24 25 27 28 29 30 37 38 39 40 47 48 49 58 59 90 97 100 107 108
+		255 256 300 99999999999 38;5;3 38;5;250 48;5;0 48;5;16 38;2;1;20;255 48;2;0;0;0 38;2;1;20 48;5 38;5; 38;2;256;1;2
+		4:3 4:0 38:5:9 48:2:1:2:3 48:2::1:2:3 58;2;4;5;6 58:5:1 38;3;1;2;3 38;1 38;6;1;2;3;4 48;2;255;255;255 38;5;231`)
+	params = append(params, "", "")
+	rng := rand.New(rand.NewPCG(1, 2))
+	s := NewTerminalRenderer(io.Discard, nil)
+	b := &s.book
+	parsed, written := 0, 0
+	var id uint32
+	for range 100000 {
+		seq := "\x1b["
+		for i := range rng.IntN(rng.IntN(20) + 1) {
+			if i > 0 {
+				seq += ";"
+			}
+			seq += params[rng.IntN(len(params))]
+		}
+		seq += "m"
+
+		want := b.style(id)
+		p := ansi.GetParser()
+		ansi.DecodeSequence(seq, 0, p)
+		ReadStyle(p.Params(), &want)
+		ansi.PutParser(p)
+
+		next, n := s.step(seq+"1m", id)
+		if got := b.style(next); n != len(seq) || got != want {
+			t.Fatalf("%q after %+v gives %+v, %d, want %+v", seq, b.style(id), got, n, want)
+		}
+		if p := b.pens[id]; p.readSGR(seq) > 0 {
+			parsed++
+		}
+
+		if next != id {
+			was := b.style(id)
+			if got := b.appendStep([]byte("x"), &b.pens[id], &b.pens[next]); got != nil {
+				written++
+				if exp := want.AppendDiff([]byte("x"), &was); !bytes.Equal(got, exp) {
+					t.Fatalf("from %+v to %+v is %q, want %q", was, want, got, exp)
+				}
+			}
+		}
+		id = next
+	}
+	if parsed < 20000 || written < 20000 {
+		t.Fatalf("only %d sequences read and %d written", parsed, written)
 	}
 }
 

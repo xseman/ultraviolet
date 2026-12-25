@@ -30,8 +30,7 @@ func screenCells(r *TerminalRenderer) *Buffer {
 			case c&runeMask == 0:
 				content = ""
 			}
-			pen := &r.book.pens[c.pen()]
-			b.Lines[y][x] = Cell{Content: content, Style: pen.Style, Link: pen.Link, Width: r.book.width(c)}
+			b.Lines[y][x] = Cell{Content: content, Style: r.book.style(c.pen()), Link: r.book.link(c.pen()), Width: r.book.width(c)}
 		}
 	}
 	return b
@@ -73,11 +72,11 @@ func TestRendererModelDoesNotKeepFrames(t *testing.T) {
 		for c := range r.book.clusterIDs {
 			kept = append(kept, c.content)
 		}
-		for _, p := range r.book.pens {
-			kept = append(kept, p.Link.URL, p.Link.Params)
+		for _, l := range r.book.links {
+			kept = append(kept, l.URL, l.Params)
 		}
-		for p := range r.book.penIDs {
-			kept = append(kept, p.link.URL, p.link.Params)
+		for l := range r.book.linkIDs {
+			kept = append(kept, l.URL, l.Params)
 		}
 		for _, s := range kept {
 			for j, f := range frames[:i+1] {
@@ -87,7 +86,7 @@ func TestRendererModelDoesNotKeepFrames(t *testing.T) {
 			}
 		}
 	}
-	if len(r.book.clusters) == 0 || len(r.book.pens) < 2 {
+	if len(r.book.clusters) == 0 || len(r.book.links) < 2 {
 		t.Error("the frames put no cluster or no link into the model")
 	}
 }

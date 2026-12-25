@@ -47,8 +47,8 @@ func TestReadText(t *testing.T) {
 			if ok != c.ok {
 				t.Errorf("method %d, %q: read on its own is %v, want %v", m, c.line, ok, c.ok)
 			}
-			if pen := s.book.pens[r.open]; ok && (pen.Style != c.open.Style || pen.Link != c.open.Link) {
-				t.Errorf("method %d, %q leaves %+v in use, want %+v", m, c.line, pen, c.open)
+			if style, link := s.book.style(r.open), s.book.link(r.open); ok && (style != c.open.Style || link != c.open.Link) {
+				t.Errorf("method %d, %q leaves %+v, %+v in use, want %+v", m, c.line, style, link, c.open)
 			}
 		}
 	}

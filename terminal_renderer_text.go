@@ -236,27 +236,20 @@ func (s *TerminalRenderer) runeRun(str string) (text string, size, width int) {
 	return str[:n], size, int(info.width)
 }
 
-// maxSteps is how many sequences the codebook remembers.
-const maxSteps = 4096
-
 // step returns the pen in use after the escape sequence or control character str
-// starts with, pen before it, and the length of that. A program draws with a few
-// sequences over and over, so most are looked up. The length is 0 for one that
-// does more than change the pen, or does not end.
-func (s *TerminalRenderer) step(str string, pen uint32) (to uint32, n int) {
+// starts with, id before it, and the length of that. The length is 0 for one
+// that does more than change the pen, or does not end.
+func (s *TerminalRenderer) step(str string, id uint32) (to uint32, n int) {
 	b := &s.book
-	from := source{pen: pen}
-	if end := strings.IndexByte(str[:min(len(str), 64)], 'm') + 1; end > 0 && str[0] == ansi.ESC {
-		from.text = str[:end]
-		if to, ok := b.steps[from]; ok {
-			return to, end
-		}
+	next := b.pens[id]
+	if n := next.readSGR(str); n > 0 {
+		return b.penID(next), n
 	}
 
 	p := ansi.GetParser()
 	defer ansi.PutParser(p)
 	seq, _, n, state := s.textMethod.DecodeSequenceInString(str, parser.GroundState, p)
-	style, link := b.pens[pen].Style, b.pens[pen].Link
+	style, link := b.style(id), b.link(id)
 	switch {
 	case state != parser.GroundState || seq == "\r" || passThrough(seq):
 		return 0, 0
@@ -265,16 +258,7 @@ func (s *TerminalRenderer) step(str string, pen uint32) (to uint32, n int) {
 	case ansi.HasOscPrefix(seq) && p.Command() == 8:
 		ReadLink(p.Data(), &link)
 	}
-
-	to = b.pen(&style, &link)
-	if n == len(from.text) {
-		if len(b.steps) >= maxSteps {
-			clear(b.steps)
-		}
-		from.text = strings.Clone(from.text)
-		b.steps[from] = to
-	}
-	return to, n
+	return b.pen(&style, &link), n
 }
 
 // content returns the content of a cell.
@@ -294,9 +278,14 @@ func (b *codebook) content(c code) string {
 // line returns the cells of r.
 func (b *codebook) line(r *row) Line {
 	l := make(Line, len(r.cells))
+	var last uint32
+	var style Style
+	var link Link
 	for x, c := range r.cells {
-		pen := &b.pens[c.pen()]
-		l[x] = Cell{Content: b.content(c), Style: pen.Style, Link: pen.Link, Width: b.width(c)}
+		if id := c.pen(); id != last {
+			last, style, link = id, b.style(id), b.link(id)
+		}
+		l[x] = Cell{Content: b.content(c), Style: style, Link: link, Width: b.width(c)}
 	}
 	return l
 }
