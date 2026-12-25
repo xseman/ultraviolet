@@ -774,6 +774,11 @@ type RenderBuffer struct {
 	// set holds the first cell of the line [RenderBuffer.SetLine] put in each
 	// row. A row that holds another line by now is not set.
 	set []*Cell
+
+	// rows are the rows [TerminalRenderer.DrawString] put in place of Lines, nil
+	// for the others, and book is what their codes stand for.
+	rows []*row
+	book *codebook
 }
 
 // NewRenderBuffer creates a new [RenderBuffer] with the given width and height.
@@ -836,9 +841,28 @@ func (b *RenderBuffer) isSet(y int) bool {
 	return y < len(b.set) && b.set[y] != nil && len(b.Lines[y]) > 0 && b.set[y] == &b.Lines[y][0]
 }
 
-// unset replaces the set lines in the rows [y0, y1) with copies, which can be
-// written to.
+// Line returns the line at the given y position, or nil if there is none.
+func (b *RenderBuffer) Line(y int) Line {
+	b.unset(y, y+1)
+	return b.Buffer.Line(y)
+}
+
+// CellAt returns the cell at the given position. It returns nil if the
+// position is out of bounds.
+func (b *RenderBuffer) CellAt(x, y int) *Cell {
+	b.unset(y, y+1)
+	return b.Buffer.CellAt(x, y)
+}
+
+// unset gives the rows [y0, y1) lines of their own, which can be written to: a
+// copy of a set line, or the cells of a row drawn from a string.
 func (b *RenderBuffer) unset(y0, y1 int) {
+	for y := max(y0, 0); y < min(y1, len(b.rows)); y++ {
+		if r := b.rows[y]; r != nil {
+			b.Lines[y] = b.book.line(r)
+			b.rows[y] = nil
+		}
+	}
 	for y := max(y0, 0); y < min(y1, len(b.set), len(b.Lines)); y++ {
 		if b.isSet(y) {
 			b.Lines[y] = slices.Clone(b.Lines[y])
@@ -978,6 +1002,7 @@ func (b *RenderBuffer) Resize(width, height int) {
 	if width != curWidth {
 		b.unset(0, curHeight)
 	}
+	b.unset(height, curHeight)
 	if width < curWidth {
 		for y := range min(curHeight, height) {
 			if lo, _ := b.Lines[y].cut(width); lo < width {

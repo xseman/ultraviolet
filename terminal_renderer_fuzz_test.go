@@ -302,26 +302,28 @@ func FuzzTerminalRenderer(f *testing.F) {
 		for y := range rows {
 			rows[y] = NewLine(w)
 		}
+		text := false // whether this frame comes as text, over rows written in place in others
 		put := func(y int, l Line) {
 			rows[y] = l
-			switch in.pick(3) {
-			case 0:
-				buf.SetLine(y, l)
-			case 1:
+			if text {
+				return
+			}
+			if in.pick(2) > 0 {
 				buf.ClearArea(Rect(0, y, w, 1))
 				buf.TouchLine(0, y, w)
 				copy(buf.Lines[y], l)
-			default:
-				for x := range l {
-					if l[x].Width > 0 {
-						buf.SetCell(x, y, &l[x])
-					}
+				return
+			}
+			for x := range l {
+				if l[x].Width > 0 {
+					buf.SetCell(x, y, &l[x])
 				}
 			}
 		}
 
 		buf.TouchLine(0, 0, w)
 		for frame := 0; frame < 60 && len(data) > 0; frame++ {
+			text = in.pick(2) > 0
 			switch in.pick(10) {
 			case 0, 1, 2, 3:
 				for range 1 + in.pick(4) {
@@ -370,6 +372,10 @@ func FuzzTerminalRenderer(f *testing.F) {
 				for y := range rows {
 					put(y, in.draw(NewLine(w), method))
 				}
+			}
+
+			if text {
+				r.DrawString(ScreenBuffer{buf, method}, Lines(rows).Render())
 			}
 
 			was := screen.Clone()

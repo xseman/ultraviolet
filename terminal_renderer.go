@@ -180,6 +180,17 @@ type TerminalRenderer struct {
 	steps  map[uint64]penStep // how to get from one pen to another, see [TerminalRenderer.updatePen]
 	erased []code             // what [TerminalRenderer.transformLine] left of a row it erased the start of
 
+	// texts is the rows of the last strings [TerminalRenderer.DrawString] drew,
+	// all measured with textMethod and textWidth columns wide, and runes what
+	// that method says about the runes met last, by a hash. strings is how many
+	// strings there were, and drawn the buffer the last one went into.
+	texts      map[source]*row
+	textMethod ansi.Method
+	textWidth  int
+	runes      [256]runeInfo
+	strings    int
+	drawn      *RenderBuffer
+
 	// profile is the color profile to use when downsampling colors. This is
 	// used to determine the appropriate color the terminal can display.
 	profile colorprofile.Profile
@@ -206,6 +217,7 @@ func NewTerminalRenderer(w io.Writer, env []string) (s *TerminalRenderer) {
 	s.saved = s.cur
 	s.book = newCodebook()
 	s.lines = make(map[*Cell]*row)
+	s.texts = make(map[source]*row)
 	s.steps = make(map[uint64]penStep)
 	return
 }
@@ -958,7 +970,7 @@ func (s *TerminalRenderer) repaintLine(newbuf *RenderBuffer, y int) {
 	// would leave the half-glyph on screen forever.
 	s.screen[y] = s.frame[y]
 	if clipped < s.width {
-		r := s.newRow()
+		r := s.newRow(s.width)
 		clear(r.cells[copy(r.cells, newLine[:clipped]):])
 		s.book.describe(r)
 		s.screen[y] = r

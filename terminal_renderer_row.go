@@ -2,7 +2,6 @@ package uv
 
 import (
 	"image/color"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -86,6 +85,9 @@ type codebook struct {
 	unsure [256]uint32
 	// unsureClusters is the same for each of clusters.
 	unsureClusters []bool
+
+	// steps holds the pen in use after an escape sequence, see [codebook.step].
+	steps map[source]uint32
 }
 
 // newCodebook returns a codebook whose pen 0 is no style and no link.
@@ -93,6 +95,7 @@ func newCodebook() codebook {
 	b := codebook{
 		penIDs:     make(map[penKey]uint32),
 		clusterIDs: make(map[cluster]uint32),
+		steps:      make(map[source]uint32),
 	}
 	b.pen(&Style{}, &Link{})
 	return b
@@ -208,6 +211,13 @@ type row struct {
 	// line is the line the row was read from if it was given to
 	// [RenderBuffer.SetLine], and so holds the same cells for good.
 	line Line
+
+	// source is what [TerminalRenderer.DrawString] read the row from, open the
+	// pen it leaves in use, and last the last string that had it, 0 if none.
+	source source
+	open   uint32
+	last   int
+
 	// live is used by [TerminalRenderer.sweep].
 	live bool
 }
@@ -299,28 +309,29 @@ func (b *codebook) read(r *row, l Line) {
 	b.describe(r)
 }
 
-// newRow returns a row to fill in and put on the screen or in the frame: before
-// that, the next call may return it again.
-func (s *TerminalRenderer) newRow() *row {
+// newRow returns a row of width cells to fill in and put on the screen or in the
+// frame: before that, the next call may return it again.
+func (s *TerminalRenderer) newRow(width int) *row {
 	if len(s.free) == 0 && len(s.rows) >= 4*len(s.screen) {
 		s.sweep()
 	}
 	if n := len(s.free) - 1; n >= 0 {
 		r := s.free[n]
 		s.free = s.free[:n]
-		if len(r.cells) != s.width {
-			r.cells = make([]code, s.width)
+		if len(r.cells) != width {
+			r.cells = make([]code, width)
 		}
 		return r
 	}
 
-	r := &row{cells: make([]code, s.width)}
+	r := &row{cells: make([]code, width)}
 	s.rows = append(s.rows, r)
 	return r
 }
 
-// sweep frees the rows neither the screen nor the frame shows. Until then those
-// read from set lines are at hand for a frame that shows one again.
+// sweep frees the rows neither the screen nor the frame shows, nor one of the
+// last two strings drawn. Until then those read from strings and from set lines
+// are at hand for a frame that shows one again.
 func (s *TerminalRenderer) sweep() {
 	for _, rows := range [...][]*row{s.screen, s.frame, {s.blank}} {
 		for _, r := range rows {
@@ -331,10 +342,14 @@ func (s *TerminalRenderer) sweep() {
 	}
 
 	for _, r := range s.rows {
-		if !r.live {
+		if !r.live && (r.last == 0 || r.last < s.strings-1) {
 			if r.line != nil {
 				delete(s.lines, &r.line[0])
 				r.line = nil
+			}
+			if r.last > 0 {
+				delete(s.texts, r.source)
+				r.source, r.last = source{}, 0
 			}
 			s.free = append(s.free, r)
 		}
@@ -344,6 +359,10 @@ func (s *TerminalRenderer) sweep() {
 
 // readLine returns line y of newbuf as a row.
 func (s *TerminalRenderer) readLine(newbuf *RenderBuffer, y int) *row {
+	if newbuf.book == &s.book && y < len(newbuf.rows) && newbuf.rows[y] != nil {
+		return newbuf.rows[y]
+	}
+
 	line := newbuf.Line(y)
 	set := newbuf.isSet(y)
 	if set {
@@ -353,7 +372,7 @@ func (s *TerminalRenderer) readLine(newbuf *RenderBuffer, y int) *row {
 		}
 	}
 
-	r := s.newRow()
+	r := s.newRow(s.width)
 	s.book.read(r, line)
 	if set {
 		r.line = line
@@ -365,7 +384,7 @@ func (s *TerminalRenderer) readLine(newbuf *RenderBuffer, y int) *row {
 // blankRow returns a row of the given blank.
 func (s *TerminalRenderer) blankRow(blank code) *row {
 	if s.blank == nil || len(s.blank.cells) != s.width || s.width > 0 && s.blank.cells[0] != blank {
-		r := s.newRow()
+		r := s.newRow(s.width)
 		for x := range r.cells {
 			r.cells[x] = blank
 		}
@@ -394,7 +413,7 @@ func (s *TerminalRenderer) resizeScreen(width, height int) {
 // resizeRow returns old cut or filled up with blanks to width columns. A wide
 // cell the cut goes through is blanked, as [Line.cut] does.
 func (s *TerminalRenderer) resizeRow(old *row, width int) *row {
-	r := s.newRow()
+	r := s.newRow(s.width)
 	n := copy(r.cells, old.cells)
 	for x := n; x < width; x++ {
 		r.cells[x] = emptyCode
@@ -437,22 +456,39 @@ func (s *TerminalRenderer) trimCodebook() {
 	}
 	s.cur.pen, s.saved.pen = pen(s.cur.pen), pen(s.saved.pen)
 
-	screen := slices.Clone(s.screen)
+	// The rows that stay are changed in place, as the buffer drawn last holds
+	// some: those of the screen and of the last strings.
+	for _, r := range s.screen {
+		r.live = true
+	}
 	clear(s.lines)
+	clear(s.texts)
+	rows := s.rows
 	s.rows, s.free = nil, nil
-	for y, r := range screen {
-		n := &row{cells: make([]code, len(r.cells))}
+	for _, r := range rows {
+		r.line = nil
+		if r.last < s.strings-1 {
+			r.source, r.last = source{}, 0
+		}
+		if !r.live && r.last == 0 {
+			continue
+		}
+
+		r.live = false
 		for x, c := range r.cells {
 			symbol := c & symbolMask
 			if c&clusterFlag != 0 {
 				cl := &old.clusters[c&runeMask]
 				symbol = s.book.symbol(cl.content, cl.width)
 			}
-			n.cells[x] = symbol.withPen(pen(c.pen()))
+			r.cells[x] = symbol.withPen(pen(c.pen()))
 		}
-		s.book.describe(n)
-		s.rows = append(s.rows, n)
-		s.screen[y] = n
+		s.book.describe(r)
+		s.rows = append(s.rows, r)
+		if r.last > 0 {
+			r.source.pen, r.open = pen(r.source.pen), pen(r.open)
+			s.texts[r.source] = r
+		}
 	}
 	s.booked = max(len(s.book.pens), len(s.book.clusters))
 }
