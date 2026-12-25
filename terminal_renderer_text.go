@@ -60,7 +60,7 @@ func (s *TerminalRenderer) DrawString(buf ScreenBuffer, str string) {
 			if r == nil {
 				clear(b.rows)
 				b.Clear()
-				NewStyledString(str).Draw(untracked{b.Buffer, buf.Method}, b.Bounds())
+				NewStyledString(str).Draw(buf, buf.Bounds())
 				return
 			}
 			b.rows[y] = r
@@ -74,18 +74,6 @@ func (s *TerminalRenderer) DrawString(buf ScreenBuffer, str string) {
 // startsWithLine reports whether line is the first line of str.
 func startsWithLine(str, line string) bool {
 	return strings.HasPrefix(str, line) && (len(str) == len(line) || str[len(line)] == '\n')
-}
-
-// untracked draws into a buffer whose lines are all touched already, so it does
-// not compare each cell with the one it replaces.
-type untracked struct {
-	*Buffer
-	method WidthMethod
-}
-
-// WidthMethod implements [Screen].
-func (u untracked) WidthMethod() WidthMethod {
-	return u.method
 }
 
 // textRow returns the row a line of a styled string draws, or nil when more
