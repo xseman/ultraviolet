@@ -1,9 +1,7 @@
 package uv
 
 import (
-	"bytes"
 	"image"
-	"io"
 	"slices"
 	"strings"
 
@@ -156,106 +154,226 @@ func (l Line) At(x int) *Cell {
 // String returns the string representation of the line. Any trailing spaces
 // are removed.
 func (l Line) String() string {
-	var buf strings.Builder
-	var pending bytes.Buffer
-	for _, c := range l {
-		if c.IsZero() {
-			continue
-		}
-		if c.Equal(&EmptyCell) {
-			pending.WriteByte(' ')
-			continue
-		}
-		if pending.Len() > 0 {
-			buf.WriteString(pending.String())
-			pending.Reset()
-		}
-		buf.WriteString(c.String())
-	}
+	return string(l.appendString(nil))
+}
 
-	return buf.String()
+// appendString appends the text of the line to buf.
+func (l Line) appendString(buf []byte) []byte {
+	blanks := 0
+	for i := range l {
+		c := &l[i] // not a copy: a cell is 112 bytes
+		plain := c.Style.IsZero() && c.Link.IsZero()
+		if plain && c.Width == 0 && c.Content == "" { // the rest of a wide cell
+			continue
+		}
+		if plain && c.Width == 1 && c.Content == " " { // EmptyCell
+			blanks++
+			continue
+		}
+		if blanks > 0 {
+			buf = appendSpaces(buf, blanks)
+			blanks = 0
+		}
+		buf = append(buf, c.Content...)
+	}
+	return buf
 }
 
 // Render renders the line to a string with all the required attributes and
 // styles.
 func (l Line) Render() string {
-	var buf strings.Builder
-	buf.Grow(len(l))
-	renderLine(&buf, l)
-	return buf.String()
+	var r LineRenderer
+	r.Write(l)
+	return r.Render(0)
 }
 
-// spaces is a run of blanks for renderLine to write pending ones from.
+// LineRenderer renders a line to a string with all the required attributes and
+// styles as its cells come, from the left: what it has after each of them is
+// what [Line.Render] gives for the cells so far. A caller that writes a line in
+// order has its text without going over the cells again. The zero value is an
+// empty line, and a copy is the line up to there, to go back to.
+type LineRenderer struct {
+	buf    []byte
+	pen    Style // what the text so far leaves set
+	link   Link
+	styled bool // either of them is
+	blanks int  // plain blanks at the end, not in buf yet
+}
+
+// Reset empties the line, keeping its memory for the next one.
+func (r *LineRenderer) Reset() {
+	*r = LineRenderer{buf: r.buf[:0]}
+}
+
+// Write adds cells to the line.
+func (r *LineRenderer) Write(cells Line) {
+	for i := range cells {
+		c := &cells[i] // not a copy: a cell is 112 bytes
+		if !c.Style.IsZero() || len(c.Link.URL) != 0 || len(c.Link.Params) != 0 {
+			if r.blanks > 0 {
+				r.flushBlanks()
+			}
+			r.restyle(&c.Style, &c.Link)
+			r.buf = append(r.buf, c.Content...)
+			continue
+		}
+
+		if len(c.Content) == 1 {
+			if c.Content[0] == ' ' && c.Width == 1 { // EmptyCell
+				r.blanks++
+				continue
+			}
+			if r.blanks > 0 || r.styled {
+				r.flushBlanks()
+				r.restyle(&c.Style, &c.Link)
+			}
+			r.buf = append(r.buf, c.Content[0])
+			continue
+		}
+
+		if len(c.Content) == 0 && c.Width == 0 { // the rest of a wide cell
+			continue
+		}
+		r.flushBlanks()
+		r.restyle(&c.Style, &c.Link)
+		r.buf = append(r.buf, c.Content...)
+	}
+}
+
+// WriteText adds a cell of width 1 for each byte of text, printable ASCII, all
+// with the style and link given. It does what [LineRenderer.Write] does with
+// those cells.
+func (r *LineRenderer) WriteText(text []byte, style *Style, link *Link) {
+	n := len(text)
+	if style.IsZero() && link.IsZero() {
+		for n > 0 && text[n-1] == ' ' {
+			n--
+		}
+	}
+	if n > 0 {
+		r.flushBlanks()
+		r.restyle(style, link)
+		r.buf = append(r.buf, text[:n]...)
+	}
+	r.blanks += len(text) - n
+}
+
+// WriteCell adds n cells like c. It does what [LineRenderer.Write] does with
+// them.
+func (r *LineRenderer) WriteCell(c *Cell, n int) {
+	if n <= 0 {
+		return
+	}
+	plain := c.Style.IsZero() && c.Link.IsZero()
+	switch {
+	case plain && c.Width == 1 && c.Content == " ": // EmptyCell
+		r.blanks += n
+	case plain && c.Width == 0 && c.Content == "": // the rest of a wide cell
+	default:
+		r.flushBlanks()
+		r.restyle(&c.Style, &c.Link)
+		if c.Content == " " {
+			r.buf = appendSpaces(r.buf, n)
+			return
+		}
+		for range n {
+			r.buf = append(r.buf, c.Content...)
+		}
+	}
+}
+
+// Render returns the line followed by n more blank cells.
+func (r *LineRenderer) Render(n int) string {
+	var tmp [1024]byte // most lines fit: only the string is allocated
+	return string(r.appendTail(append(tmp[:0], r.buf...), n))
+}
+
+// appendTail appends the blanks at the end of the line and n more, or what
+// closes it when there are none.
+func (r *LineRenderer) appendTail(buf []byte, n int) []byte {
+	if n += r.blanks; n > 0 {
+		return appendSpaces(r.appendReset(buf), n)
+	}
+	return r.appendEnd(buf)
+}
+
+// RenderTrimmed returns the line without the blank cells at its end.
+func (r *LineRenderer) RenderTrimmed() string {
+	if !r.styled {
+		return string(r.buf)
+	}
+	var tmp [1024]byte
+	return string(r.appendEnd(append(tmp[:0], r.buf...)))
+}
+
+// appendReset appends what brings the pen and the link back to none before a
+// plain cell.
+func (r *LineRenderer) appendReset(buf []byte) []byte {
+	if !r.pen.IsZero() {
+		buf = append(buf, ansi.ResetStyle...)
+	}
+	if !r.link.IsZero() {
+		buf = append(buf, resetHyperlink...)
+	}
+	return buf
+}
+
+// appendEnd appends what closes the line after its last cell.
+func (r *LineRenderer) appendEnd(buf []byte) []byte {
+	if r.link.URL != "" {
+		buf = append(buf, resetHyperlink...)
+	}
+	if !r.pen.IsZero() {
+		buf = append(buf, ansi.ResetStyle...)
+	}
+	return buf
+}
+
+// flushBlanks writes the blanks seen and not written yet.
+func (r *LineRenderer) flushBlanks() {
+	if r.blanks == 0 {
+		return
+	}
+	if r.styled {
+		r.buf = r.appendReset(r.buf)
+		r.pen, r.link, r.styled = Style{}, Link{}, false
+	}
+	r.buf = appendSpaces(r.buf, r.blanks)
+	r.blanks = 0
+}
+
+// restyle writes what changes the pen and the link to those of the next cell.
+func (r *LineRenderer) restyle(style *Style, link *Link) {
+	if !style.Equal(&r.pen) {
+		r.buf = style.AppendDiff(r.buf, &r.pen)
+		r.pen = *style
+	}
+
+	if *link != r.link {
+		if r.link.URL != "" {
+			r.buf = append(r.buf, resetHyperlink...)
+			r.link = Link{}
+		}
+		if *link != r.link {
+			r.buf = append(r.buf, ansi.SetHyperlink(link.URL, link.Params)...)
+			r.link = *link
+		}
+	}
+
+	r.styled = !r.pen.IsZero() || !r.link.IsZero()
+}
+
+var resetHyperlink = ansi.ResetHyperlink()
+
+// spaces is a run of blanks for appendSpaces to append pending ones from.
 const spaces = "                                                                "
 
-// writeSpaces writes n spaces to buf.
-func writeSpaces(buf io.StringWriter, n int) {
+// appendSpaces appends n spaces to buf.
+func appendSpaces(buf []byte, n int) []byte {
 	for ; n > len(spaces); n -= len(spaces) {
-		_, _ = buf.WriteString(spaces)
+		buf = append(buf, spaces...)
 	}
-	_, _ = buf.WriteString(spaces[:n])
-}
-
-func renderLine(buf io.StringWriter, l Line) {
-	var pen Style
-	var link Link
-	pending := 0 // blanks seen and not written yet
-
-	for i := range l {
-		c := &l[i] // not a copy: a cell is 112 bytes
-		if c.Content == "" && c.IsZero() {
-			continue
-		}
-		if c.Content == " " && c.Width == 1 && c.Style.IsZero() && c.Link.IsZero() { // EmptyCell
-			if !pen.IsZero() {
-				_, _ = buf.WriteString(ansi.ResetStyle)
-				pen = Style{}
-			}
-			if !link.IsZero() {
-				_, _ = buf.WriteString(ansi.ResetHyperlink())
-				link = Link{}
-			}
-			pending++
-			continue
-		}
-
-		if pending > 0 {
-			writeSpaces(buf, pending)
-			pending = 0
-		}
-
-		if c.Style.IsZero() && !pen.IsZero() {
-			_, _ = buf.WriteString(ansi.ResetStyle)
-			pen = Style{}
-		}
-		if !c.Style.Equal(&pen) {
-			seq := c.Style.Diff(&pen)
-			_, _ = buf.WriteString(seq)
-			pen = c.Style
-		}
-
-		// Write the URL escape sequence
-		if c.Link != link && link.URL != "" {
-			_, _ = buf.WriteString(ansi.ResetHyperlink())
-			link = Link{}
-		}
-		if c.Link != link {
-			_, _ = buf.WriteString(ansi.SetHyperlink(c.Link.URL, c.Link.Params))
-			link = c.Link
-		}
-
-		_, _ = buf.WriteString(c.String())
-	}
-
-	if pending > 0 {
-		writeSpaces(buf, pending)
-	}
-	if link.URL != "" {
-		_, _ = buf.WriteString(ansi.ResetHyperlink())
-	}
-	if !pen.IsZero() {
-		_, _ = buf.WriteString(ansi.ResetStyle)
-	}
+	return append(buf, spaces[:n]...)
 }
 
 // Lines represents a slice of lines.
@@ -277,22 +395,25 @@ func (ls Lines) Width() int {
 
 // String returns the string representation of the lines.
 func (ls Lines) String() string {
-	var buf strings.Builder
+	var buf []byte
 	for i, l := range ls {
-		buf.WriteString(l.String())
+		buf = l.appendString(buf)
 		if i < len(ls)-1 {
-			_ = buf.WriteByte('\n')
+			buf = append(buf, '\n')
 		}
 	}
-	return buf.String()
+	return string(buf)
 }
 
 // Render renders the lines to a styled string with all the required attributes
 // and styles.
 func (ls Lines) Render() string {
 	var buf strings.Builder
+	var r LineRenderer
 	for i, l := range ls {
-		renderLine(&buf, l)
+		r.Reset()
+		r.Write(l)
+		buf.Write(r.appendTail(r.buf, 0))
 		if i < len(ls)-1 {
 			_ = buf.WriteByte('\n')
 		}
