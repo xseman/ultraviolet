@@ -1,6 +1,8 @@
 package uv
 
 import (
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -760,4 +762,31 @@ func width(s string) int {
 
 func height(s string) int {
 	return strings.Count(s, "\n") + 1
+}
+
+// TestLineFill checks that filling a run of cells is setting each of them,
+// wide cells across its ends included.
+func TestLineFill(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		got := NewLine(8)
+		for range 6 {
+			got.Set(rnd.IntN(8), &Cell{Content: "x", Width: 1 + rnd.IntN(3), Style: Style{Attrs: AttrBold}})
+		}
+		want := slices.Clone(got)
+		c := &Cell{Content: "y", Width: 1}
+		if rnd.IntN(2) == 0 {
+			c = nil
+		}
+
+		x0, x1 := rnd.IntN(12)-2, rnd.IntN(12)-2
+		got.fill(c, x0, x1)
+		for x := x0; x < x1; x++ {
+			want.Set(x, c)
+		}
+
+		if !slices.Equal(got, want) {
+			t.Fatalf("filling %d to %d gives %v, want %v", x0, x1, got, want)
+		}
+	}
 }
