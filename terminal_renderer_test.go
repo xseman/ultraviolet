@@ -1403,7 +1403,7 @@ func BenchmarkRenderFrameScrollOptim(b *testing.B) {
 	}
 }
 
-// Render across alternating grow/shrink resizes, exercising the early curbuf
+// Render across alternating grow/shrink resizes, exercising the early model
 // resize and the forced clear on shrink. The buffers are built up front so the
 // measurement is the renderer's resize handling and not ScreenBuffer.Resize
 // reallocating a grid every iteration.
