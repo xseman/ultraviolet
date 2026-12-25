@@ -82,6 +82,9 @@ func TestRendererTrimsCodebook(t *testing.T) {
 			}
 			buf.SetCell(i%w, i/w, &c)
 		}
+		for y := range h {
+			buf.TouchLine(0, y, w)
+		}
 		r.Render(buf)
 		if err := r.Flush(); err != nil {
 			t.Fatal(err)
@@ -91,6 +94,9 @@ func TestRendererTrimsCodebook(t *testing.T) {
 		}
 		out.Reset()
 
+		if frame > 0 && r.Painted(Rect(0, h/2, w, h/2)) {
+			t.Fatalf("frame %d: the half that did not change was written again", frame)
+		}
 		for y := range h {
 			for x := range w {
 				if got, want := screen.CellAt(x, y), buf.CellAt(x, y); !sameVisible(got, want) {

@@ -224,6 +224,7 @@ var (
 	fuzzStyles   = []Style{
 		{},
 		{Fg: ansi.BasicColor(1)},
+		{Fg: ansi.IndexedColor(1)},
 		{Bg: ansi.IndexedColor(200)},
 		{Fg: color.RGBA{255, 255, 255, 255}, Bg: color.RGBA{1, 2, 3, 255}, Attrs: AttrBold},
 		{Fg: ansi.BasicColor(15), Attrs: AttrBold | AttrFaint},
@@ -302,9 +303,11 @@ func FuzzTerminalRenderer(f *testing.F) {
 		for y := range rows {
 			rows[y] = NewLine(w)
 		}
-		text := false // whether this frame comes as text, over rows written in place in others
+		text := false              // whether this frame comes as text, over rows written in place in others
+		past := slices.Clone(rows) // every line the frame showed
 		put := func(y int, l Line) {
 			rows[y] = l
+			past = append(past, l)
 			if text {
 				return
 			}
@@ -324,7 +327,7 @@ func FuzzTerminalRenderer(f *testing.F) {
 		buf.TouchLine(0, 0, w)
 		for frame := 0; frame < 60 && len(data) > 0; frame++ {
 			text = in.pick(2) > 0
-			switch in.pick(10) {
+			switch in.pick(12) {
 			case 0, 1, 2, 3:
 				for range 1 + in.pick(4) {
 					y := in.pick(h)
@@ -357,6 +360,12 @@ func FuzzTerminalRenderer(f *testing.F) {
 				}
 			case 8:
 				r.Erase()
+			case 10, 11: // lines come back
+				for y := in.pick(h); y < h; y++ {
+					if l := past[in.pick(256)*len(past)/256]; len(l) == w {
+						put(y, l)
+					}
+				}
 			case 9:
 				h = 1 + in.pick(12)
 				if fullscreen {
