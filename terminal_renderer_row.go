@@ -429,11 +429,15 @@ func (r *row) isBlank(blank code) bool {
 
 // describe works out what a row says about its cells.
 func (b *codebook) describe(r *row) {
-	r.wide, r.unsure = false, false
+	var wide, unsure bool
 	var hash uint64
-	var differ code
+	var differ, was code
+	if len(r.cells) > 0 {
+		was = r.cells[0]
+	}
 	for _, c := range r.cells {
-		differ |= c ^ r.cells[0]
+		differ |= c ^ was
+		was = c
 		symbol := c & symbolMask
 		hash = (hash ^ uint64(symbol)) * 0x9e3779b97f4a7c15
 
@@ -443,12 +447,12 @@ func (b *codebook) describe(r *row) {
 			continue
 		}
 		if b.width(c) > 1 {
-			r.wide = true
-		} else if !r.unsure {
-			r.unsure = b.isUnsure(c)
+			wide = true
+		} else if !unsure {
+			unsure = b.isUnsure(c)
 		}
 	}
-	r.hash = hash
+	r.hash, r.wide, r.unsure = hash, wide, unsure
 	r.uniform = differ == 0
 }
 

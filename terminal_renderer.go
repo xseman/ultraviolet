@@ -805,27 +805,29 @@ func (s *TerminalRenderer) emitRange(newbuf *RenderBuffer, line []code, n int) (
 func (s *TerminalRenderer) putRange(newbuf *RenderBuffer, oldLine, newLine []code, y, start, end int) (eoi bool) {
 	inline := min(cupLen(start+1, y+1), csiLen(start+1)) // [ansi.HPA] and [ansi.CUF] are as long
 	if (end - start + 1) > inline {                      //nolint:nestif
-		var j, same int
-		for j, same = start, 0; j <= end; j++ {
-			oldCell, newCell := oldLine[j], newLine[j]
+		same := 0
+		next := newLine[:end+1]
+		was := oldLine[:len(next)]
+		for j := start; j < len(next); j++ {
+			oldCell, newCell := was[j], next[j]
 			if same == 0 && oldCell.isWidePlaceholder() && newCell.isWidePlaceholder() {
 				continue
 			}
 			if oldCell == newCell {
 				same++
-			} else {
-				// Moving the cursor past a run of unchanged cells is cheaper
-				// than writing them again, and leaves them alone.
-				if same > inline {
-					s.emitRange(newbuf, newLine[start:], j-same-start)
-					s.move(newbuf, j, y)
-					start = j
-				}
-				same = 0
+				continue
 			}
+			// Moving the cursor past a run of unchanged cells is cheaper
+			// than writing them again, and leaves them alone.
+			if same > inline {
+				s.emitRange(newbuf, newLine[start:], j-same-start)
+				s.move(newbuf, j, y)
+				start = j
+			}
+			same = 0
 		}
 
-		i := s.emitRange(newbuf, newLine[start:], j-same-start)
+		i := s.emitRange(newbuf, newLine[start:], end+1-same-start)
 
 		// Always return 1 for the next [tScreen.move] after a
 		// [tScreen.putRange] if we found identical characters at end of
@@ -1000,17 +1002,23 @@ func (s *TerminalRenderer) transformLine(newbuf *RenderBuffer, y int) {
 	s.screen[y] = s.frame[y]
 
 	// Find the first differing cell
-	firstCell := 0
-	for firstCell < s.width && oldLine[firstCell] == newLine[firstCell] {
-		firstCell++
+	firstCell := s.width
+	for x, c := range oldLine[:len(newLine)] {
+		if c != newLine[x] {
+			firstCell = x
+			break
+		}
 	}
 
 	// It might be cheaper to clear leading spaces with [ansi.EL] 1 i.e.
 	// [ansi.EraseLineLeft].
 	blank := newLine[0]
-	nFirstCell := 0
-	for nFirstCell < s.width && newLine[nFirstCell] == blank {
-		nFirstCell++
+	nFirstCell := s.width
+	for x, c := range newLine {
+		if c != blank {
+			nFirstCell = x
+			break
+		}
 	}
 	if nFirstCell-firstCell > len(ansi.EraseLineLeft) && s.book.canClear(blank) {
 		if nFirstCell == s.width {
