@@ -1,97 +1,78 @@
 package uv
 
-import "hash/maphash"
+import "math/bits"
 
-// hash returns the hash value of a [Line].
-func hash(h *maphash.Hash, l Line) uint64 {
-	h.Reset()
-	for _, c := range l {
-		// maphash writes can not fail
-		_, _ = h.WriteString(c.Content)
-	}
-
-	return h.Sum64()
-}
-
-// hashmap represents a single [Line] hash.
+// hashmap counts the lines of one hash on the screen and in the frame.
 type hashmap struct {
 	value              uint64
-	oldcount, newcount int
-	oldindex, newindex int
+	oldcount, newcount int32
+	oldindex, newindex int32
 }
 
 // The value used to indicate lines created by insertions and scrolls.
 const newIndex = -1
 
-// updateHashmap updates the hashmap with the new hash value. reuse reports
-// that newhash holds every line of newbuf as the last render drew it, which
-// is what the screen holds now, so it becomes oldhash and only the rows
-// touched since are hashed again.
-func (s *TerminalRenderer) updateHashmap(newbuf *RenderBuffer, reuse bool) {
-	height := newbuf.Height()
-
-	if reuse && len(s.oldhash) == height && len(s.newhash) == height {
-		copy(s.oldhash, s.newhash)
-		for i := range height {
-			if newbuf.Touched[i].touched() {
-				s.newhash[i] = hash(&s.hasher, newbuf.Line(i))
-			}
-		}
-	} else {
-		if len(s.oldhash) != height {
-			s.oldhash = make([]uint64, height)
-		}
-		if len(s.newhash) != height {
-			s.newhash = make([]uint64, height)
-		}
-		for i := range height {
-			s.oldhash[i] = hash(&s.hasher, s.curbuf.Line(i))
-			s.newhash[i] = hash(&s.hasher, newbuf.Line(i))
-		}
-	}
-
-	s.hashtab = make([]hashmap, (height+1)*2)
-	for i := range height {
-		hashval := s.oldhash[i]
-
-		// Find matching hash or empty slot
-		var idx int
-		for idx = 0; idx < len(s.hashtab) && s.hashtab[idx].value != 0; idx++ {
-			if s.hashtab[idx].value == hashval {
-				break
-			}
-		}
-
-		s.hashtab[idx].value = hashval // in case this is a new hash
-		s.hashtab[idx].oldcount++
-		s.hashtab[idx].oldindex = i
-	}
-	for i := range height {
-		hashval := s.newhash[i]
-
-		// Find matching hash or empty slot
-		var idx int
-		for idx = 0; idx < len(s.hashtab) && s.hashtab[idx].value != 0; idx++ {
-			if s.hashtab[idx].value == hashval {
-				break
-			}
-		}
-
-		s.hashtab[idx].value = hashval // in case this is a new hash
-		s.hashtab[idx].newcount++
-		s.hashtab[idx].newindex = i
+// updateHashmap finds the line of the screen each line of the frame was at, and
+// puts it in oldnum. It returns false when no line moved.
+func (s *TerminalRenderer) updateHashmap() bool {
+	// A line that moved changes both the place it left and the one it took.
+	changed := 0
+	for i, r := range s.frame {
 		s.oldnum[i] = newIndex // init old indices slice
+		if r.hash != s.screen[i].hash {
+			changed++
+		}
+	}
+	if changed < 2 {
+		return false
+	}
+
+	// Open addressing, at most half full, with the highest bits of the hash
+	// as the place to start from.
+	height := len(s.frame)
+	size := 1 << bits.Len(uint(4*height))
+	if len(s.hashtab) != size {
+		s.hashtab = make([]hashmap, size)
+	}
+	clear(s.hashtab)
+	entry := func(hash uint64) *hashmap {
+		i := bits.RotateLeft64(hash, bits.Len(uint(size))-1) & uint64(size-1)
+		for {
+			e := &s.hashtab[i]
+			if e.oldcount+e.newcount == 0 || e.value == hash {
+				e.value = hash
+				return e
+			}
+			i = (i + 1) & uint64(size-1)
+		}
+	}
+	for i := range height {
+		e := entry(s.screen[i].hash)
+		e.oldcount++
+		e.oldindex = int32(i)
+	}
+	for i := range height {
+		e := entry(s.frame[i].hash)
+		e.newcount++
+		e.newindex = int32(i)
 	}
 
 	// Mark line pair corresponding to unique hash pairs.
-	for i := 0; i < len(s.hashtab) && s.hashtab[i].value != 0; i++ {
-		hsp := &s.hashtab[i]
-		if hsp.oldcount == 1 && hsp.newcount == 1 && hsp.oldindex != hsp.newindex {
-			s.oldnum[hsp.newindex] = hsp.oldindex
+	moved := false
+	for i, r := range s.frame {
+		if r.hash == s.screen[i].hash {
+			continue
+		}
+		if e := entry(r.hash); e.oldcount == 1 && e.newcount == 1 {
+			s.oldnum[i] = int(e.oldindex)
+			moved = true
 		}
 	}
+	if !moved {
+		return false
+	}
 
-	s.growHunks(newbuf)
+	s.growHunks()
 
 	// Eliminate bad or impossible shifts. This includes removing those hunks
 	// which could not grow because of conflicts, as well those which are to be
@@ -120,34 +101,11 @@ func (s *TerminalRenderer) updateHashmap(newbuf *RenderBuffer, reuse bool) {
 	}
 
 	// After clearing invalid hunks, try grow the rest.
-	s.growHunks(newbuf)
+	s.growHunks()
+	return true
 }
 
-// scrollOldhash scrolls the oldhash slice by 'n' lines between 'top' and 'bot'.
-func (s *TerminalRenderer) scrollOldhash(n, top, bot int) {
-	if len(s.oldhash) == 0 {
-		return
-	}
-
-	size := bot - top + 1 - abs(n)
-	if n > 0 {
-		// Move existing hashes up
-		copy(s.oldhash[top:], s.oldhash[top+n:top+n+size])
-		// Recalculate hashes for newly shifted-in lines
-		for i := bot; i > bot-n; i-- {
-			s.oldhash[i] = hash(&s.hasher, s.curbuf.Line(i))
-		}
-	} else {
-		// Move existing hashes down
-		copy(s.oldhash[top-n:], s.oldhash[top:top+size])
-		// Recalculate hashes for newly shifted-in lines
-		for i := top; i < top-n; i++ {
-			s.oldhash[i] = hash(&s.hasher, s.curbuf.Line(i))
-		}
-	}
-}
-
-func (s *TerminalRenderer) growHunks(newbuf *RenderBuffer) {
+func (s *TerminalRenderer) growHunks() {
 	var (
 		backLimit    int // limits for cells to fill
 		backRefLimit int // limit for references
@@ -155,7 +113,7 @@ func (s *TerminalRenderer) growHunks(newbuf *RenderBuffer) {
 		nextHunk     int
 	)
 
-	height := newbuf.Height()
+	height := len(s.frame)
 	for i < height && s.oldnum[i] == newIndex {
 		i++
 	}
@@ -196,8 +154,8 @@ func (s *TerminalRenderer) growHunks(newbuf *RenderBuffer) {
 			backLimit = backRefLimit + (-shift)
 		}
 		for i >= backLimit {
-			if s.newhash[i] == s.oldhash[i+shift] ||
-				s.costEffective(newbuf, i+shift, i, shift < 0) {
+			if s.frame[i].hash == s.screen[i+shift].hash ||
+				s.costEffective(i+shift, i, shift < 0) {
 				s.oldnum[i] = i + shift
 			} else {
 				break
@@ -211,8 +169,8 @@ func (s *TerminalRenderer) growHunks(newbuf *RenderBuffer) {
 			forwardLimit = forwardRefLimit - shift
 		}
 		for i < forwardLimit {
-			if s.newhash[i] == s.oldhash[i+shift] ||
-				s.costEffective(newbuf, i+shift, i, shift > 0) {
+			if s.frame[i].hash == s.screen[i+shift].hash ||
+				s.costEffective(i+shift, i, shift > 0) {
 				s.oldnum[i] = i + shift
 			} else {
 				break
@@ -230,7 +188,7 @@ func (s *TerminalRenderer) growHunks(newbuf *RenderBuffer) {
 
 // costEffective returns true if the cost of moving line 'from' to line 'to' seems to be
 // cost effective. 'blank' indicates whether the line 'to' would become blank.
-func (s *TerminalRenderer) costEffective(newbuf *RenderBuffer, from, to int, blank bool) bool {
+func (s *TerminalRenderer) costEffective(from, to int, blank bool) bool {
 	if from == to {
 		return false
 	}
@@ -247,48 +205,49 @@ func (s *TerminalRenderer) costEffective(newbuf *RenderBuffer, from, to int, bla
 	var costBeforeMove int
 	if blank {
 		// Cost of updating blank line at destination.
-		costBeforeMove = s.updateCostBlank(newbuf, newbuf.Line(to))
+		costBeforeMove = s.updateCostBlank(s.frame[to])
 	} else {
 		// Cost of updating exiting line at destination.
-		costBeforeMove = s.updateCost(newbuf, s.curbuf.Line(to), newbuf.Line(to))
+		costBeforeMove = updateCost(s.screen[to], s.frame[to])
 	}
 
 	// Add cost of updating source line
-	costBeforeMove += s.updateCost(newbuf, s.curbuf.Line(newFrom), newbuf.Line(from))
+	costBeforeMove += updateCost(s.screen[newFrom], s.frame[from])
 
 	// Calculate costs after moving.
 	var costAfterMove int
 	if newFrom == from {
 		// Source becomes blank after move
-		costAfterMove = s.updateCostBlank(newbuf, newbuf.Line(from))
+		costAfterMove = s.updateCostBlank(s.frame[from])
 	} else {
 		// Source gets updated from another line
-		costAfterMove = s.updateCost(newbuf, s.curbuf.Line(newFrom), newbuf.Line(from))
+		costAfterMove = updateCost(s.screen[newFrom], s.frame[from])
 	}
 
 	// Add cost of moving source line to destination
-	costAfterMove += s.updateCost(newbuf, s.curbuf.Line(from), newbuf.Line(to))
+	costAfterMove += updateCost(s.screen[from], s.frame[to])
 
 	// Return true if moving is cost effective (costs less or equal)
 	return costBeforeMove >= costAfterMove
 }
 
-func (s *TerminalRenderer) updateCost(_ *RenderBuffer, from, to Line) (cost int) {
-	var fidx, tidx int
-	for i := s.curbuf.Width(); i > 0; i, fidx, tidx = i-1, fidx+1, tidx+1 {
-		if !cellEqual(from.At(fidx), to.At(tidx)) {
+func updateCost(from, to *row) (cost int) {
+	if from == to {
+		return 0
+	}
+	for i, c := range from.cells {
+		if c != to.cells[i] {
 			cost++
 		}
 	}
 	return
 }
 
-func (s *TerminalRenderer) updateCostBlank(_ *RenderBuffer, to Line) (cost int) {
+func (s *TerminalRenderer) updateCostBlank(to *row) (cost int) {
 	// This assumes bce capability.
 	blank := s.clearBlank()
-	var tidx int
-	for i := s.curbuf.Width(); i > 0; i, tidx = i-1, tidx+1 {
-		if !cellEqual(blank, to.At(tidx)) {
+	for _, c := range to.cells {
+		if c != blank {
 			cost++
 		}
 	}

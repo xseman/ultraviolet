@@ -770,6 +770,10 @@ type RenderBuffer struct {
 	// not meaningful, since the rows still exist, so the renderer restores the
 	// length rather than checking it at every read.
 	Touched []*LineData
+
+	// set holds the first cell of the line [RenderBuffer.SetLine] put in each
+	// row. A row that holds another line by now is not set.
+	set []*Cell
 }
 
 // NewRenderBuffer creates a new [RenderBuffer] with the given width and height.
@@ -808,6 +812,9 @@ func (b *RenderBuffer) Touch(x, y int) {
 // from here on, so a caller can keep a drawn line and set it again, in another
 // row or a later frame. Two rows holding the same line therefore hold equal
 // cells, which the renderer can tell without comparing them.
+//
+// The methods of the RenderBuffer put a copy in the row before they change it.
+// The renderer holds on to l for a while after the row shows something else.
 func (b *RenderBuffer) SetLine(y int, l Line) {
 	if y < 0 || y >= len(b.Lines) {
 		return
@@ -815,6 +822,29 @@ func (b *RenderBuffer) SetLine(y int, l Line) {
 
 	b.Lines[y] = l
 	b.TouchLine(0, y, len(l))
+	if len(b.set) < len(b.Lines) {
+		b.set = append(b.set, make([]*Cell, len(b.Lines)-len(b.set))...)
+	}
+	b.set[y] = nil
+	if len(l) > 0 {
+		b.set[y] = &l[0]
+	}
+}
+
+// isSet reports whether row y holds a line [RenderBuffer.SetLine] put there.
+func (b *RenderBuffer) isSet(y int) bool {
+	return y < len(b.set) && b.set[y] != nil && len(b.Lines[y]) > 0 && b.set[y] == &b.Lines[y][0]
+}
+
+// unset replaces the set lines in the rows [y0, y1) with copies, which can be
+// written to.
+func (b *RenderBuffer) unset(y0, y1 int) {
+	for y := max(y0, 0); y < min(y1, len(b.set), len(b.Lines)); y++ {
+		if b.isSet(y) {
+			b.Lines[y] = slices.Clone(b.Lines[y])
+		}
+		b.set[y] = nil
+	}
 }
 
 // TouchedLines returns the number of touched lines in the buffer.
@@ -835,6 +865,7 @@ func (b *RenderBuffer) SetCell(x, y int, c *Cell) {
 		return
 	}
 
+	b.unset(y, y+1)
 	l := b.Lines[y]
 	// A line touched end to end stays so whatever the cell changes, so it
 	// needs no comparing: after a Clear, which touches every line, that is
@@ -876,6 +907,7 @@ func (b *RenderBuffer) InsertLine(y, n int, c *Cell) {
 // rectangle's horizontal bounds are affected. Lines are pushed out of the
 // rectangle bounds and lost. This follows terminal [ansi.IL] behavior.
 func (b *RenderBuffer) InsertLineArea(y, n int, c *Cell, area Rectangle) {
+	b.unset(y, area.Max.Y)
 	b.insertLineArea(y, n, c, area, b.TouchLine)
 	for i := area.Min.Y - n; i < area.Max.Y; i++ { // each row once: the area and the n above it
 		b.TouchLine(area.Min.X, i, area.Max.X-area.Min.X)
@@ -895,6 +927,7 @@ func (b *RenderBuffer) DeleteLine(y, n int, c *Cell) {
 // new blank lines are created at the bottom. This follows terminal [ansi.DL]
 // behavior.
 func (b *RenderBuffer) DeleteLineArea(y, n int, c *Cell, area Rectangle) {
+	b.unset(y, area.Max.Y)
 	b.deleteLineArea(y, n, c, area, b.TouchLine)
 	for i := area.Min.Y; i < area.Max.Y+n; i++ { // each row once: the area and the n below it
 		b.TouchLine(area.Min.X, i, area.Max.X-area.Min.X)
@@ -913,6 +946,7 @@ func (b *RenderBuffer) InsertCell(x, y, n int, c *Cell) {
 // optional cell, within the rectangle bounds. Only cells within the
 // rectangle's bounds are affected, following terminal [ansi.ICH] behavior.
 func (b *RenderBuffer) InsertCellArea(x, y, n int, c *Cell, area Rectangle) {
+	b.unset(y, y+1)
 	if lo, hi := b.insertCellArea(x, y, n, c, area); lo < hi {
 		b.TouchLine(lo, y, hi-lo)
 	}
@@ -930,6 +964,7 @@ func (b *RenderBuffer) DeleteCell(x, y, n int, c *Cell) {
 // optional cell, within the rectangle bounds. Only cells within the
 // rectangle's bounds are affected, following terminal [ansi.DCH] behavior.
 func (b *RenderBuffer) DeleteCellArea(x, y, n int, c *Cell, area Rectangle) {
+	b.unset(y, y+1)
 	if lo, hi := b.deleteCellArea(x, y, n, c, area); lo < hi {
 		b.TouchLine(lo, y, hi-lo)
 	}
@@ -940,6 +975,9 @@ func (b *RenderBuffer) DeleteCellArea(x, y, n int, c *Cell, area Rectangle) {
 // blanks left by a wide cell that the new right edge cuts through.
 func (b *RenderBuffer) Resize(width, height int) {
 	curWidth, curHeight := b.Width(), b.Height()
+	if width != curWidth {
+		b.unset(0, curHeight)
+	}
 	if width < curWidth {
 		for y := range min(curHeight, height) {
 			if lo, _ := b.Lines[y].cut(width); lo < width {
@@ -961,6 +999,7 @@ func (b *RenderBuffer) Resize(width, height int) {
 
 // Clear clears the buffer with space cells and marks all lines as touched.
 func (b *RenderBuffer) Clear() {
+	b.unset(0, len(b.Lines))
 	b.Buffer.Clear()
 	w := b.Width()
 	for y := range b.Lines {
@@ -982,6 +1021,7 @@ func (b *RenderBuffer) Fill(c *Cell) {
 // FillArea fills the buffer with the given cell within the specified rectangle
 // and marks the affected lines as touched.
 func (b *RenderBuffer) FillArea(c *Cell, area Rectangle) {
+	b.unset(area.Min.Y, area.Max.Y)
 	for y := max(area.Min.Y, 0); y < min(area.Max.Y, len(b.Lines)); y++ {
 		if lo, hi := b.Lines[y].fill(c, area.Min.X, area.Max.X); lo < hi {
 			b.TouchLine(lo, y, hi-lo)
