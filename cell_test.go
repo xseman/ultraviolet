@@ -773,4 +773,13 @@ func TestColorEqualThemeColors(t *testing.T) {
 			t.Errorf("colorEqual(%#v, %#v) = %v, want %v", tc.b, tc.a, got, tc.want)
 		}
 	}
+
+	// So going from one to the other is written.
+	maroon, red := &Style{Fg: color.RGBA{R: 128, A: 255}}, &Style{Fg: ansi.Red}
+	if got, want := StyleDiff(maroon, red), "\x1b[31m"; got != want {
+		t.Errorf("from #800000 to red: %q, want %q", got, want)
+	}
+	if got, want := StyleDiff(red, maroon), "\x1b[38;2;128;0;0m"; got != want {
+		t.Errorf("from red to #800000: %q, want %q", got, want)
+	}
 }
